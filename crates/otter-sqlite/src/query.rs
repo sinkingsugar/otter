@@ -269,7 +269,7 @@ fn query(
   }
   bind(&mut stmt, params).map_err(Failure::Script)?;
 
-  let names: Vec<Arc<str>> = stmt.column_names().into_iter().map(Arc::from).collect();
+  let names: Vec<Arc<str>> = stmt.column_names().map(Arc::from).collect();
   // Rows are built in key order, so each insert appends.
   let mut order: Vec<usize> = (0..names.len()).collect();
   order.sort_by(|a, b| names[*a].cmp(&names[*b]));

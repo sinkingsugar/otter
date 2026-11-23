@@ -36,7 +36,7 @@ This repository should be usable without previous chat history or private agent 
 - `crates/otter-core`: compose (`compose.rs`), the shard contract (`shard.rs`), the scheduler (`stackless/`: frame arena, engine, mesh), shared lifecycle helpers (`lifecycle.rs`), and the prototype shards (`shards/`).
 - `crates/otter-io`: I/O shards (`Http.Get`) on a shared Tokio runtime, following 1.x's HTTP module. Native only.
 - `crates/otter-text`: text shards that need third-party crates: `Regex.*` on the Rust `regex` engine, `Hash.*` (SHA-2, SHA-1, MD5, BLAKE2b, BLAKE3, XXH3), `UUID` and `NanoID`. Native and wasm; not in the ESP32 firmware.
-- `crates/otter-sqlite`: `Db.Query`, read-only SQLite queries on rusqlite 0.40 with the bundled SQLite (keep the 0.40 line: hosts link it too). Native only (desktop and iOS); keeps C out of `otter-io`.
+- `crates/otter-sqlite`: `Db.Query`, read-only SQLite queries on rusqlite 0.41 with the bundled SQLite (a change of line is a breaking change for hosts that link it too). Native only (desktop and iOS); keeps C out of `otter-io`.
 - `crates/otter-lang`: the language frontend: hand-written lexer and parser with spans, lowering to `WireDef`/`ShardDef` with a source map, and `check`/`run` (`docs/surface-syntax-review.md`).
 - `crates/otter-cli`: the `otter` command (`check [--json]`, `run`, `watch`, `describe`, `search`, `catalog`, `tool`).
 - `bench/`: benchmarks matched with 1.x (`shards-1x/`, `http-concurrency/`), compose costs gated in CI (`compose/`), and the authoring eval (`authoring/`, golden path §8; its README says how to run it).

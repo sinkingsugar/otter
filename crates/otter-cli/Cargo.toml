@@ -32,4 +32,4 @@ tokio = { version = "1", features = ["signal"] }
 
 [dev-dependencies]
 # Builds the SQLite fixtures of the CLI tests (the version otter-sqlite uses).
-rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }

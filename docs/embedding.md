@@ -8,7 +8,7 @@ How a Rust program (the host) adds its own shards and runs Otter scripts on them
 - `otter-lang`: source to wire definitions, `check` and `run`, sessions with hot reload (§5), and tools (§6).
 - `otter-io` (native only): the shared Tokio runtime, `spawn` for async work and `spawn_blocking` for blocking work, and the `Http.Get`, `Http.Post` and `FS.*` shards.
 - `otter-text` (native and wasm): regular expressions, hashes, `UUID` and `NanoID`, the text shards that need third-party crates.
-- `otter-sqlite` (native only: desktop and iOS): `Db.Query`, read-only queries of existing SQLite databases (§3, "Databases while running"). It bundles SQLite through rusqlite 0.40 (`libsqlite3-sys` 0.38); a host that links rusqlite itself must use the same line, since two `libsqlite3-sys` versions cannot link into one binary. Building it needs a C compiler for the target (Xcode's for iOS).
+- `otter-sqlite` (native only: desktop and iOS): `Db.Query`, read-only queries of existing SQLite databases (§3, "Databases while running"). It bundles SQLite through rusqlite 0.41 (`libsqlite3-sys` 0.39); a host that links rusqlite itself must use the same line, since two `libsqlite3-sys` versions cannot link into one binary. Building it needs a C compiler for the target (Xcode's for iOS).
 
 Depend on them by path or git. Host shards live in the host's own crate, and nothing in this repository needs to know about them.
 
