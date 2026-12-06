@@ -779,8 +779,10 @@ fn shell_runs_pipelines_and_expansions() {
     "42\n"
   );
   assert_eq!(
-    text(&completed(run(r#""piped" | Process.Shell("cat | rev")"#))),
-    "depip"
+    text(&completed(run(
+      r#""piped" | Process.Shell("cat | tr a-z A-Z")"#
+    ))),
+    "PIPED"
   );
   assert_eq!(
     text(&completed(run(
