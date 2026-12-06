@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use otter_core::diagnostic::{Diagnostic, Phase, json_str};
 use otter_core::diagnostic::{PathStep, path_json};
 use otter_core::signature::{Analysis, Occurrence};
-use otter_core::{Catalog, Error, InstanceId, Mesh, Outcome, Type, Var};
+use otter_core::{CancelToken, Catalog, Error, InstanceId, Mesh, Outcome, Type, Var};
 
 use crate::ast::{BlockKind, Literal, Statement};
 use crate::files::{Files, FsFiles};
@@ -605,6 +605,92 @@ impl Program {
         // As fast as it can progress: no empty ticks while every instance
         // waits (on I/O or a timed pause), and no CPU spent on them.
         mesh.wait(None, None);
+      }
+    }
+    let outcomes = instances
+      .into_iter()
+      .map(|(wire, id)| (wire, entry_outcomes.remove(&id)))
+      .collect();
+    Ok(RunReport {
+      ticks,
+      outcomes,
+      spawned_failures: spawned,
+    })
+  }
+
+  /// Like [`Program::run`], stopping and cancelling every live instance when
+  /// `cancel` fires (e.g. a host's Ctrl-C handler). Kept separate from `run`
+  /// so the uncancellable loop adds no per-tick overhead.
+  pub fn run_with_cancel(&self, cancel: &CancelToken) -> Result<RunReport, Vec<Diagnostic>> {
+    let mut mesh = self.mesh();
+    let entries = self.entries();
+    mesh.reserve_instances(entries.len());
+    let mut instances = Vec::with_capacity(entries.len());
+    let mut errors = Vec::new();
+    for wire in entries {
+      match mesh.compile(&wire, Type::none()) {
+        Ok(compiled) => match mesh.spawn(&compiled, Var::None) {
+          Ok(id) => instances.push((wire, id)),
+          Err(err) => errors.push(self.diagnostic(PathStep::Wire(wire.clone()), err)),
+        },
+        Err(err) => errors.push(self.diagnostic(PathStep::Wire(wire.clone()), err)),
+      }
+    }
+    if !errors.is_empty() {
+      return Err(errors);
+    }
+    let run = self.lowered.run.as_ref();
+    let frame = run
+      .and_then(|r| r.fps)
+      .and_then(|fps| Duration::try_from_secs_f64(1.0 / fps).ok());
+    let iterations = run.and_then(|r| r.iterations);
+    let entry_ids: HashSet<InstanceId> = instances.iter().map(|(_, id)| *id).collect();
+    let mut entry_outcomes: HashMap<InstanceId, Outcome> = HashMap::default();
+    let mut spawned = Vec::new();
+    let mut ticks = 0i64;
+    let mut next = Instant::now();
+    loop {
+      if cancel.is_cancelled() {
+        for (_, id) in &instances {
+          mesh.cancel(*id);
+        }
+        for (id, wire, outcome) in mesh.take_finished() {
+          if entry_ids.contains(&id) {
+            entry_outcomes.insert(id, outcome);
+          } else if matches!(outcome, Outcome::Failed(_)) {
+            spawned.push((wire, outcome));
+          }
+        }
+        break;
+      }
+      mesh.tick();
+      ticks += 1;
+      for (id, wire, outcome) in mesh.take_finished() {
+        if entry_ids.contains(&id) {
+          entry_outcomes.insert(id, outcome);
+        } else if matches!(outcome, Outcome::Failed(_)) {
+          spawned.push((wire, outcome));
+        }
+      }
+      if mesh.running() == 0 || iterations.is_some_and(|n| ticks >= n) {
+        break;
+      }
+      if cancel.is_cancelled() {
+        continue;
+      }
+      if let Some(frame) = frame {
+        next = next.checked_add(frame).unwrap_or_else(Instant::now);
+        while let Some(remaining) = next.checked_duration_since(Instant::now()) {
+          if cancel.is_cancelled() {
+            break;
+          }
+          std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+        if Instant::now() > next {
+          next = Instant::now();
+        }
+      } else {
+        mesh.wait(None, Some(cancel));
       }
     }
     let outcomes = instances

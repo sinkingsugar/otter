@@ -1,0 +1,31 @@
+[package]
+name = "otter-shell"
+description = "Otter process execution and interactive PTY shell shards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["docs", "pty"]
+# Documentation prose in shard descriptions; off for small builds.
+docs = ["otter-core/docs"]
+# Persistent interactive PTY sessions (`Shell.*`) via `portable-pty`.
+pty = ["dep:portable-pty", "dep:regex"]
+
+[dependencies]
+otter-core = { path = "../otter-core", default-features = false }
+# Shared Tokio runtime and cancellation tokens.
+otter-io = { path = "../otter-io", default-features = false }
+tokio = { version = "1", features = ["process", "io-util", "time", "sync", "macros"] }
+portable-pty = { version = "0.9", optional = true }
+regex = { version = "1.11", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+otter-lang = { path = "../otter-lang", default-features = false }

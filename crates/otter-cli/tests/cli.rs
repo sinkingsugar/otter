@@ -576,3 +576,144 @@ fn if_decides_with_script_arguments_and_watches_the_taken_includes() {
   watch.send("q");
   assert!(watch.exits_cleanly());
 }
+
+#[cfg(all(unix, feature = "shell"))]
+#[test]
+fn shell_and_process_shards_run_from_cli() {
+  let (code, out, err) = otter(&["describe", "Process.Run"]);
+  assert_eq!(code, 0, "{err}");
+  assert!(out.contains("\"name\":\"Process.Run\""), "{out}");
+
+  let (code, out, err) = otter(&["describe", "Shell.Open"]);
+  assert_eq!(code, 0, "{err}");
+  assert!(out.contains("Shell.Session"), "{out}");
+
+  let file = script(
+    "shell-script.otr",
+    r#"
+Process.Shell("printf '%s' 'one-shot'") = a
+Shell.Open() = s
+"export GREET=hello" | Shell.Exec(s)
+"printf '%s' \"$GREET\"" | Shell.Exec(s) | .output = b
+Shell.Close(s)
+[a b] | String.Join(" + ")
+"#,
+  );
+  let (code, out, err) = otter(&["run", &file]);
+  assert_eq!(
+    (code, out.as_str()),
+    (0, "root: \"one-shot + hello\"\n"),
+    "{err}"
+  );
+}
+
+#[cfg(all(unix, feature = "shell"))]
+#[test]
+fn otter_tool_excludes_shell_by_default_and_allows_with_opt_in() {
+  let tool_src = r#"
+@fn(RunCmd input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.input.cmd | If({IsString} {ExpectString} {"" | Fail}) = c
+  Process.Shell(c)
+})
+{
+  definition: {
+    name: "shell-test"
+    description: "runs a command"
+    parameters: {type: "object" properties: {cmd: {type: "string"}} required: ["cmd"]}
+  }
+  use: "RunCmd"
+}
+"#;
+  let file = script("shell-tool.otr", tool_src);
+
+  // Default `otter tool` must reject Process.* / Shell.* so tool calls keep
+  // their FsAccess::within confinement.
+  let (code, _, err) = otter(&["tool", &file]);
+  assert_eq!(code, 1, "expected tool load failure without --allow-shell");
+  assert!(err.contains("unknown shard `Process.Shell`"), "{err}");
+
+  // Explicit opt-in succeeds.
+  let (code, out, err) = otter(&["tool", "--allow-shell", &file, r#"{"cmd":"printf ok"}"#]);
+  assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+}
+
+#[cfg(all(unix, feature = "shell"))]
+#[test]
+fn sigint_to_otter_run_kills_spawned_process_group() {
+  use std::process::Stdio;
+  use std::time::{Duration, Instant};
+
+  let pid_file =
+    std::env::temp_dir().join(format!("otter-cli-sigint-child-{}.pid", std::process::id()));
+  let _ = std::fs::remove_file(&pid_file);
+  let file = script(
+    "sigint-shell.otr",
+    &format!(
+      "Process.Shell(\"echo $$ > '{}'; exec sleep 30\")\n",
+      pid_file.display()
+    ),
+  );
+  let mut child = Command::new(env!("CARGO_BIN_EXE_otter"))
+    .args(["run", &file])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+
+  // Wait for the grandchild shell to write its pid.
+  let deadline = Instant::now() + Duration::from_secs(5);
+  let child_pid: i32 = loop {
+    if let Ok(text) = std::fs::read_to_string(&pid_file)
+      && let Ok(pid) = text.trim().parse::<i32>()
+    {
+      break pid;
+    }
+    assert!(Instant::now() < deadline, "child did not write pid file");
+    std::thread::sleep(Duration::from_millis(20));
+  };
+
+  // Send SIGINT to the `otter run` process itself.
+  let otter_pid = child.id().to_string();
+  let status = Command::new("kill")
+    .args(["-INT", &otter_pid])
+    .status()
+    .unwrap();
+  assert!(status.success());
+
+  // `otter run` must exit promptly with a non-zero interrupt status and must
+  // have killed the child process group.
+  let wait_deadline = Instant::now() + Duration::from_secs(5);
+  let exit = loop {
+    if let Some(status) = child.try_wait().unwrap() {
+      break status;
+    }
+    assert!(
+      Instant::now() < wait_deadline,
+      "otter run did not exit on SIGINT"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+  };
+  assert!(
+    !exit.success(),
+    "interrupted otter run must exit non-zero, got {exit}"
+  );
+
+  let kill_check_deadline = Instant::now() + Duration::from_secs(2);
+  loop {
+    let alive = Command::new("kill")
+      .args(["-0", &child_pid.to_string()])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .unwrap()
+      .success();
+    if !alive {
+      break;
+    }
+    assert!(
+      Instant::now() < kill_check_deadline,
+      "spawned child {child_pid} survived SIGINT to otter run"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}

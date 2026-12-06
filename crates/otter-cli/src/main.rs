@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 use otter_core::diagnostic::{Diagnostic, json_str};
-use otter_core::{Catalog, Outcome};
-use otter_lang::{CheckReport, FsFiles, Program, RunReport, Source, render};
+use otter_core::{CancelToken, Catalog, Outcome};
+use otter_lang::{CallOptions, CheckReport, FsFiles, Program, RunReport, Source, render};
 
 mod watch;
 
@@ -38,17 +38,82 @@ const USAGE: &str = "usage:
   otter describe <shard>
   otter search <text>
   otter catalog
-  otter tool <file> [arguments-json]";
+  otter tool [--allow-shell] <file> [arguments-json]";
+
+fn base_catalog(include_shell: bool) -> Catalog {
+  let catalog = if include_shell {
+    Catalog::new(&[
+      otter_core::shards::CATALOG,
+      otter_io::CATALOG,
+      otter_text::CATALOG,
+      #[cfg(feature = "sqlite")]
+      otter_sqlite::CATALOG,
+      #[cfg(feature = "shell")]
+      otter_shell::CATALOG,
+    ])
+  } else {
+    Catalog::new(&[
+      otter_core::shards::CATALOG,
+      otter_io::CATALOG,
+      otter_text::CATALOG,
+      #[cfg(feature = "sqlite")]
+      otter_sqlite::CATALOG,
+    ])
+  }
+  .expect("catalog");
+  #[cfg(feature = "shell")]
+  let catalog = if include_shell {
+    catalog
+      .with_objects(&[otter_shell::OBJECTS])
+      .expect("catalog objects")
+  } else {
+    catalog
+  };
+  catalog
+}
 
 fn catalog() -> Catalog {
-  Catalog::new(&[
-    otter_core::shards::CATALOG,
-    otter_io::CATALOG,
-    otter_text::CATALOG,
-    #[cfg(feature = "sqlite")]
-    otter_sqlite::CATALOG,
-  ])
-  .expect("catalog")
+  base_catalog(true)
+}
+
+/// Default catalog for `otter tool`: excludes `otter-shell` so tool calls keep
+/// their documented `FsAccess::within(working_dir)` confinement unless the
+/// caller explicitly opts in with `--allow-shell`.
+fn tool_catalog(allow_shell: bool) -> Catalog {
+  base_catalog(allow_shell)
+}
+
+fn spawn_interrupt_watcher(cancel: CancelToken) -> tokio::task::JoinHandle<()> {
+  otter_io::runtime::runtime().spawn(async move {
+    #[cfg(unix)]
+    {
+      use tokio::signal::unix::{SignalKind, signal};
+      if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+        let code = tokio::select! {
+          _ = tokio::signal::ctrl_c() => 130,
+          _ = sigterm.recv() => 143,
+        };
+        cancel.cancel();
+        // A second signal force-exits even if a non-suspending compute loop
+        // has not yielded back to the tick boundary.
+        let code2 = tokio::select! {
+          _ = tokio::signal::ctrl_c() => 130,
+          _ = sigterm.recv() => 143,
+        };
+        let _ = code;
+        std::process::exit(code2);
+      }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    cancel.cancel();
+    let _ = tokio::signal::ctrl_c().await;
+    std::process::exit(130);
+  })
+}
+
+fn wait_for_shell_cleanup() {
+  #[cfg(feature = "shell")]
+  let _ = otter_shell::wait_for_cleanup(std::time::Duration::from_secs(2));
 }
 
 struct Options {
@@ -150,7 +215,7 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     Ok(p) => p,
     Err((source, diagnostics)) => {
       if o.json {
-        println!("{}", run_json(&o.file, &diagnostics, &[], None));
+        println!("{}", run_json(&o.file, &diagnostics, &[], None, false));
       } else {
         for d in &diagnostics {
           eprint!("{}", render(d, &source));
@@ -163,30 +228,52 @@ fn run(o: &Options) -> Result<ExitCode, String> {
 }
 
 fn run_on(program: &Program, o: &Options) -> Result<ExitCode, String> {
+  let cancel = CancelToken::new();
+  let signal = spawn_interrupt_watcher(cancel.clone());
   let (result, log) = if o.json {
-    otter_core::log::capture(|| program.run())
+    otter_core::log::capture(|| program.run_with_cancel(&cancel))
   } else {
-    (program.run(), Vec::new())
+    (program.run_with_cancel(&cancel), Vec::new())
   };
+  let interrupted = cancel.is_cancelled();
+  signal.abort();
   let report = match result {
     Ok(r) => r,
     Err(diagnostics) => {
+      wait_for_shell_cleanup();
       if o.json {
-        println!("{}", run_json(&o.file, &diagnostics, &log, None));
+        println!(
+          "{}",
+          run_json(&o.file, &diagnostics, &log, None, interrupted)
+        );
       } else {
         for d in &diagnostics {
           eprint!("{}", render(d, &program.source));
         }
       }
-      return Ok(ExitCode::FAILURE);
+      return Ok(if interrupted {
+        ExitCode::from(130)
+      } else {
+        ExitCode::FAILURE
+      });
     }
   };
+  let succeeded = report.succeeded() && !interrupted;
   if o.json {
-    println!("{}", run_json(&o.file, &[], &log, Some(&report)));
+    println!(
+      "{}",
+      run_json(&o.file, &[], &log, Some(&report), interrupted)
+    );
   } else {
     print_outcomes(&report);
   }
-  Ok(if report.succeeded() {
+  // Drop any report-owned values (such as a `Shell.Session` returned as a
+  // wire's outcome) before waiting for child teardown.
+  drop(report);
+  wait_for_shell_cleanup();
+  Ok(if interrupted {
+    ExitCode::from(130)
+  } else if succeeded {
     ExitCode::SUCCESS
   } else {
     ExitCode::FAILURE
@@ -233,9 +320,10 @@ fn run_json(
   diagnostics: &[Diagnostic],
   log: &[String],
   report: Option<&RunReport>,
+  interrupted: bool,
 ) -> String {
   let join = |items: Vec<String>| items.join(",");
-  let ok = diagnostics.is_empty() && report.is_some_and(RunReport::succeeded);
+  let ok = !interrupted && diagnostics.is_empty() && report.is_some_and(RunReport::succeeded);
   let outcomes = report.map_or(Vec::new(), |r| {
     r.outcomes
       .iter()
@@ -258,17 +346,30 @@ fn run_json(
   )
 }
 
-/// `otter tool <file> [arguments]`: loads a tool (otter_lang::Tool); with
-/// no arguments prints its definition as JSON, else calls it with the
-/// arguments (a JSON object) and prints its output, the log on stderr.
+/// `otter tool [--allow-shell] <file> [arguments]`: loads a tool
+/// (`otter_lang::Tool`); with no arguments prints its definition as JSON,
+/// else calls it with the arguments (a JSON object) and prints its output,
+/// the log on stderr. Excludes `otter-shell` by default so tool calls keep
+/// their `FsAccess::within` confinement unless `--allow-shell` is given.
 fn tool(args: &[String]) -> Result<ExitCode, String> {
-  let (file, arguments) = match args {
-    [file] => (file, None),
-    [file, arguments] => (file, Some(arguments)),
+  let mut allow_shell = false;
+  let mut rest = Vec::new();
+  for arg in args {
+    match arg.as_str() {
+      "--allow-shell" => allow_shell = true,
+      a if a.starts_with("--") && rest.is_empty() => {
+        return Err(format!("unknown option {a}"));
+      }
+      _ => rest.push(arg.as_str()),
+    }
+  }
+  let (file, arguments) = match rest.as_slice() {
+    [file] => (*file, None),
+    [file, arguments] => (*file, Some(*arguments)),
     _ => return Err("tool needs a file and, to call it, a JSON object of arguments".into()),
   };
   let source = read(file)?;
-  let tool = match otter_lang::Tool::load(source, &catalog()) {
+  let tool = match otter_lang::Tool::load(source, &tool_catalog(allow_shell)) {
     Ok(tool) => tool,
     Err(e) => {
       eprintln!("{e}");
@@ -292,7 +393,16 @@ fn tool(args: &[String]) -> Result<ExitCode, String> {
         .map(|d| d.display().to_string())
         .unwrap_or_default(),
     );
-  match tool.call(&input) {
+  let cancel = CancelToken::new();
+  let signal = spawn_interrupt_watcher(cancel.clone());
+  let options = CallOptions {
+    cancel: Some(cancel),
+    ..CallOptions::default()
+  };
+  let res = tool.call_with(&input, &options);
+  signal.abort();
+  wait_for_shell_cleanup();
+  match res {
     Ok(out) => {
       for line in &out.log {
         eprintln!("{line}");

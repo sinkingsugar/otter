@@ -13,10 +13,23 @@ pub(super) fn watch(o: &Options) -> Result<ExitCode, String> {
   let (quit, input) = mpsc::channel();
   let signal_quit = quit.clone();
   let signal = otter_io::runtime::runtime().spawn(async move {
-    let result = tokio::signal::ctrl_c()
-      .await
-      .map(|()| false)
-      .map_err(|e| e.to_string());
+    let result = async {
+      #[cfg(unix)]
+      {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+          tokio::select! {
+            r = tokio::signal::ctrl_c() => return r.map(|()| false).map_err(|e| e.to_string()),
+            _ = sigterm.recv() => return Ok(false),
+          }
+        }
+      }
+      tokio::signal::ctrl_c()
+        .await
+        .map(|()| false)
+        .map_err(|e| e.to_string())
+    }
+    .await;
     let _ = signal_quit.send(result);
   });
   std::thread::spawn(move || {
@@ -97,6 +110,9 @@ pub(super) fn watch(o: &Options) -> Result<ExitCode, String> {
     },
   );
   signal.abort();
+  drop(session);
+  #[cfg(feature = "shell")]
+  let _ = otter_shell::wait_for_cleanup(std::time::Duration::from_secs(2));
   error.map_or(Ok(ExitCode::SUCCESS), Err)
 }
 
