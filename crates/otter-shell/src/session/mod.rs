@@ -45,11 +45,23 @@
 //!   prompt themes, plugins and pagers cannot break or stall a session.
 
 mod ansi;
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 mod pty;
 mod shards;
 mod shell;
 mod transport;
 
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 pub use pty::{PtyCommand, PtyTransport};
 pub use shards::{
   CLOSE, Close, EXEC, Exec, IS_ALIVE, IsAlive, OPEN, Open, READ, RESIZE, Read, Resize, SEND,

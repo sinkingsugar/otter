@@ -13,16 +13,22 @@ workspace = true
 default = ["docs", "pty"]
 # Documentation prose in shard descriptions; off for small builds.
 docs = ["otter-core/docs"]
-# Persistent interactive PTY sessions (`Shell.*`) via `portable-pty`.
+# Persistent interactive PTY sessions (`Shell.*`) via `portable-pty` on desktop
+# targets and [`ProcessHost`] / [`ShellTransport`] everywhere (including mobile).
 pty = ["dep:portable-pty", "dep:regex"]
 
 [dependencies]
 otter-core = { path = "../otter-core", default-features = false }
 # Shared Tokio runtime and cancellation tokens.
 otter-io = { path = "../otter-io", default-features = false }
-tokio = { version = "1", features = ["process", "io-util", "time", "sync", "macros"] }
-portable-pty = { version = "0.9", optional = true }
+tokio = { version = "1", features = ["io-util", "time", "sync", "macros"] }
 regex = { version = "1.11", optional = true }
+
+# Local child spawning and local PTYs are disabled on mobile Apple targets
+# (iOS/tvOS/visionOS/watchOS), where hosts run commands through `ProcessHost`.
+[target.'cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "visionos", target_os = "watchos")))'.dependencies]
+tokio = { version = "1", features = ["process"] }
+portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

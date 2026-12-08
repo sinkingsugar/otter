@@ -622,7 +622,18 @@ impl Program {
   /// `cancel` fires (e.g. a host's Ctrl-C handler). Kept separate from `run`
   /// so the uncancellable loop adds no per-tick overhead.
   pub fn run_with_cancel(&self, cancel: &CancelToken) -> Result<RunReport, Vec<Diagnostic>> {
+    self.run_with_services(otter_core::service::Services::empty(), cancel)
+  }
+
+  /// Like [`Program::run_with_cancel`], installing `services` on the mesh
+  /// before any wire is compiled or started.
+  pub fn run_with_services(
+    &self,
+    services: &otter_core::service::Services,
+    cancel: &CancelToken,
+  ) -> Result<RunReport, Vec<Diagnostic>> {
     let mut mesh = self.mesh();
+    *mesh.services_mut() = services.clone();
     let entries = self.entries();
     mesh.reserve_instances(entries.len());
     let mut instances = Vec::with_capacity(entries.len());

@@ -717,3 +717,192 @@ fn sigint_to_otter_run_kills_spawned_process_group() {
     std::thread::sleep(Duration::from_millis(20));
   }
 }
+
+#[cfg(all(unix, feature = "shell"))]
+#[test]
+fn cli_sandbox_flags_ratchet_and_tool_confinement() {
+  if !otter_shell::os_sandbox_supported() {
+    return;
+  }
+
+  let (code, out, err) = otter(&["describe", "Process.Sandbox"]);
+  assert_eq!(code, 0, "{err}");
+  assert!(out.contains("\"name\":\"Process.Sandbox\""), "{out}");
+
+  let base = std::env::temp_dir().join(format!("otter-cli-sbx-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let work = base.join("work");
+  let outside = base.join("outside");
+  std::fs::create_dir_all(&work).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let work = std::fs::canonicalize(&work).unwrap();
+  let outside = std::fs::canonicalize(&outside).unwrap();
+
+  let secret = outside.join("secret.txt");
+  std::fs::write(&secret, "top-secret\n").unwrap();
+
+  let otter_in = |dir: &std::path::Path, args: &[&str]| -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_otter"))
+      .current_dir(dir)
+      .args(args)
+      .output()
+      .unwrap();
+    (
+      out.status.code().unwrap_or(-1),
+      String::from_utf8_lossy(&out.stdout).into_owned(),
+      String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+  };
+
+  // 1) `otter run --sandbox` allows writes inside cwd and blocks writes outside.
+  let in_work = work.join("in.txt");
+  let in_outside = outside.join("out.txt");
+  let sbx_script = work.join("sbx.otr");
+  std::fs::write(
+    &sbx_script,
+    format!(
+      "none | Process.Shell(\"echo ok > '{}'\")\n\
+       none | Process.Shell(\"echo nope > '{}'\" full: true) = res\n\
+       res.ok\n",
+      in_work.display(),
+      in_outside.display()
+    ),
+  )
+  .unwrap();
+  let (code, out, err) = otter_in(&work, &["run", "--sandbox", sbx_script.to_str().unwrap()]);
+  assert_eq!((code, out.as_str()), (0, "root: false\n"), "{err}");
+  assert_eq!(std::fs::read_to_string(&in_work).unwrap().trim(), "ok");
+  assert!(!in_outside.exists());
+
+  // 2) `otter run --sandbox-ro` blocks writes even inside cwd.
+  let ro_file = work.join("ro.txt");
+  let ro_script = work.join("ro.otr");
+  std::fs::write(
+    &ro_script,
+    format!(
+      "none | Process.Shell(\"echo nope > '{}'\" full: true) = res\nres.ok\n",
+      ro_file.display()
+    ),
+  )
+  .unwrap();
+  let (code, out, err) = otter_in(&work, &["run", "--sandbox-ro", ro_script.to_str().unwrap()]);
+  assert_eq!((code, out.as_str()), (0, "root: false\n"), "{err}");
+  assert!(!ro_file.exists());
+
+  // 3) `otter run --sandbox-deny-read` blocks reading the secret file.
+  let deny_script = work.join("deny.otr");
+  std::fs::write(
+    &deny_script,
+    format!(
+      "none | Process.Run(\"cat\" args: [\"{}\"] full: true) = res\nres.ok\n",
+      secret.display()
+    ),
+  )
+  .unwrap();
+  let (code, out, err) = otter_in(
+    &work,
+    &[
+      "run",
+      "--sandbox-ro",
+      "--sandbox-deny-read",
+      secret.to_str().unwrap(),
+      deny_script.to_str().unwrap(),
+    ],
+  );
+  assert_eq!((code, out.as_str()), (0, "root: false\n"), "{err}");
+
+  // 4) Conflicting flags fail cleanly.
+  let (code, _, err) = otter_in(
+    &work,
+    &[
+      "run",
+      "--sandbox-ro",
+      "--sandbox-write",
+      work.to_str().unwrap(),
+      ro_script.to_str().unwrap(),
+    ],
+  );
+  assert_eq!(code, 2);
+  assert!(err.contains("--sandbox-ro"), "{err}");
+
+  // 5) In-script `Process.Sandbox(...)` works out of the box under `otter run`.
+  let ratchet_out = outside.join("ratchet-escape.txt");
+  let ratchet_script = work.join("ratchet.otr");
+  std::fs::write(
+    &ratchet_script,
+    format!(
+      "Process.Sandbox(true)\n\
+       none | Process.Shell(\"echo nope > '{}'\" full: true) = res\n\
+       res.ok\n",
+      ratchet_out.display()
+    ),
+  )
+  .unwrap();
+  let (code, out, err) = otter_in(&work, &["run", ratchet_script.to_str().unwrap()]);
+  assert_eq!((code, out.as_str()), (0, "root: false\n"), "{err}");
+  assert!(!ratchet_out.exists());
+
+  // 6) `otter tool --allow-shell` confines writes to working_dir automatically,
+  //    and `--sandbox-ro` makes it read-only.
+  let tool_file = work.join("shell-sbx-tool.otr");
+  std::fs::write(
+    &tool_file,
+    r#"
+@fn(RunCmd input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.input.cmd | If({IsString} {ExpectString} {"" | Fail}) = c
+  none | Process.Shell(c full: true) = r
+  r.ok | If({ExpectBool} {"ok"} {"blocked"})
+})
+{
+  definition: {
+    name: "shell-sbx-test"
+    description: "runs a command"
+    parameters: {type: "object" properties: {cmd: {type: "string"}} required: ["cmd"]}
+  }
+  use: "RunCmd"
+}
+"#,
+  )
+  .unwrap();
+  let tool_in_work = work.join("tool-ok.txt");
+  let tool_outside = outside.join("tool-escape.txt");
+  let (code, out, err) = otter_in(
+    &work,
+    &[
+      "tool",
+      "--allow-shell",
+      tool_file.to_str().unwrap(),
+      &format!(r#"{{"cmd":"echo ok > '{}'"}}"#, tool_in_work.display()),
+    ],
+  );
+  assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+  assert!(tool_in_work.exists());
+
+  let (code, out, err) = otter_in(
+    &work,
+    &[
+      "tool",
+      "--allow-shell",
+      tool_file.to_str().unwrap(),
+      &format!(r#"{{"cmd":"echo nope > '{}'"}}"#, tool_outside.display()),
+    ],
+  );
+  assert_eq!((code, out.as_str()), (0, "blocked\n"), "{err}");
+  assert!(!tool_outside.exists());
+
+  let tool_ro = work.join("tool-ro.txt");
+  let (code, out, err) = otter_in(
+    &work,
+    &[
+      "tool",
+      "--allow-shell",
+      "--sandbox-ro",
+      tool_file.to_str().unwrap(),
+      &format!(r#"{{"cmd":"echo nope > '{}'"}}"#, tool_ro.display()),
+    ],
+  );
+  assert_eq!((code, out.as_str()), (0, "blocked\n"), "{err}");
+  assert!(!tool_ro.exists());
+
+  let _ = std::fs::remove_dir_all(&base);
+}

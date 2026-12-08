@@ -55,6 +55,7 @@ pub(super) fn watch(o: &Options) -> Result<ExitCode, String> {
   // Running watch is the opt-in for applying state resets (golden path §11).
   session.set_reset_policy(ResetPolicy::Apply);
   session.set_files(o.files());
+  session.set_services(o.sandbox.build_services()?);
   let mut error = None;
   FileWatcher::new(&o.file).run(
     &mut session,

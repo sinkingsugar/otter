@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::transport::{ReadOutcome, ShellTransport, TransportError};
+use crate::sandbox::SandboxPolicy;
 
 #[cfg(not(unix))]
 use std::io::{Read, Write};
@@ -64,7 +65,8 @@ const HANGUP_GRACE: Duration = Duration::from_millis(150);
 /// How long closing waits to reap the killed shell.
 const REAP_WAIT: Duration = Duration::from_millis(500);
 
-/// What to start: the shell, its arguments, directory and environment.
+/// What to start: the shell, its arguments, directory, environment, and
+/// optional OS sandbox policy.
 #[derive(Clone, Debug, Default)]
 pub struct PtyCommand {
   pub program: String,
@@ -76,12 +78,74 @@ pub struct PtyCommand {
   pub env: Vec<(String, String)>,
   pub rows: u16,
   pub cols: u16,
+  /// Optional OS sandbox policy enforced on the spawned shell.
+  pub sandbox: Option<SandboxPolicy>,
+}
+
+enum MasterHandle {
+  Portable(Box<dyn MasterPty + Send>),
+  #[cfg(target_os = "linux")]
+  Fd(OwnedFd),
+}
+
+impl MasterHandle {
+  fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
+    match self {
+      MasterHandle::Portable(master) => master
+        .resize(PtySize {
+          rows,
+          cols,
+          pixel_width: 0,
+          pixel_height: 0,
+        })
+        .map_err(|e| format!("cannot resize the terminal: {e}")),
+      #[cfg(target_os = "linux")]
+      MasterHandle::Fd(fd) => set_winsize(fd.as_raw_fd(), rows, cols),
+    }
+  }
+}
+
+enum ChildHandle {
+  Portable(Box<dyn Child + Send + Sync>),
+  #[cfg(target_os = "linux")]
+  Std(std::process::Child),
+}
+
+impl ChildHandle {
+  fn try_wait(&mut self) -> std::io::Result<Option<i64>> {
+    match self {
+      ChildHandle::Portable(child) => child
+        .try_wait()
+        .map(|opt| opt.map(|status| i64::from(status.exit_code()))),
+      #[cfg(target_os = "linux")]
+      ChildHandle::Std(child) => {
+        use std::os::unix::process::ExitStatusExt;
+        child.try_wait().map(|opt| {
+          opt.map(|status| {
+            status
+              .code()
+              .map(i64::from)
+              .or_else(|| status.signal().map(|s| 128 + i64::from(s)))
+              .unwrap_or(1)
+          })
+        })
+      }
+    }
+  }
+
+  fn kill(&mut self) -> std::io::Result<()> {
+    match self {
+      ChildHandle::Portable(child) => child.kill(),
+      #[cfg(target_os = "linux")]
+      ChildHandle::Std(child) => child.kill(),
+    }
+  }
 }
 
 /// The child, its exit status, and whether it was reaped: one lock, so
 /// polling and signalling never race.
 struct ChildState {
-  child: Box<dyn Child + Send + Sync>,
+  child: ChildHandle,
   exit_code: Option<i64>,
   reaped: bool,
 }
@@ -93,8 +157,8 @@ impl ChildState {
       return true;
     }
     match self.child.try_wait() {
-      Ok(Some(status)) => {
-        self.exit_code = Some(i64::from(status.exit_code()));
+      Ok(Some(code)) => {
+        self.exit_code = Some(code);
         self.reaped = true;
       }
       Ok(None) => {}
@@ -138,7 +202,7 @@ fn no_such_child(_: &std::io::Error) -> bool {
 /// A shell on a local pseudo-terminal.
 pub struct PtyTransport {
   closed: AtomicBool,
-  master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+  master: Mutex<Option<MasterHandle>>,
   #[cfg(unix)]
   reader: Mutex<Option<Arc<OwnedFd>>>,
   #[cfg(unix)]
@@ -205,6 +269,153 @@ fn poll_one(fd: RawFd, events: libc::c_short) -> Result<Option<libc::c_short>, s
   Ok((ready > 0).then_some(pfd.revents))
 }
 
+#[cfg(target_os = "linux")]
+fn set_winsize(fd: RawFd, rows: u16, cols: u16) -> Result<(), String> {
+  let ws = libc::winsize {
+    ws_row: rows,
+    ws_col: cols,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+  };
+  // SAFETY: `TIOCSWINSZ` on a valid open PTY fd with a valid `winsize` struct.
+  if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws) } < 0 {
+    return Err(format!(
+      "cannot resize the terminal: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  Ok(())
+}
+
+/// Starts a Landlock-sandboxed shell on a Linux PTY without `portable-pty`, so
+/// `setsid`, `TIOCSCTTY`, and `landlock_restrict_self` run in an
+/// async-signal-safe `pre_exec` right before `execve`.
+#[cfg(target_os = "linux")]
+fn spawn_sandboxed_linux(
+  command: &PtyCommand,
+  cwd: &std::path::Path,
+  policy: &SandboxPolicy,
+) -> Result<PtyTransport, String> {
+  use std::os::unix::process::CommandExt;
+  use std::process::{Command, Stdio};
+
+  match std::fs::metadata(cwd) {
+    Ok(meta) if meta.is_dir() => {}
+    Ok(_) => return Err(format!("cwd {} is not a directory", cwd.display())),
+    Err(e) => return Err(format!("cwd {}: {e}", cwd.display())),
+  }
+
+  // Build and populate the Landlock ruleset FD in the parent before fork.
+  let ruleset = crate::sandbox::linux::build_landlock_ruleset(policy)?;
+
+  // Open a fresh PTY master/slave pair with O_CLOEXEC.
+  // SAFETY: `posix_openpt` takes integer flags and returns a new fd or -1.
+  let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+  if master_raw < 0 {
+    return Err(format!(
+      "cannot open a pseudo-terminal: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  // SAFETY: `master_raw` is a newly opened descriptor owned by us.
+  let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+
+  // SAFETY: `grantpt` and `unlockpt` operate on our open PTY master fd.
+  if unsafe { libc::grantpt(master.as_raw_fd()) } < 0 {
+    return Err(format!(
+      "grantpt failed: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  if unsafe { libc::unlockpt(master.as_raw_fd()) } < 0 {
+    return Err(format!(
+      "unlockpt failed: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  set_winsize(master.as_raw_fd(), command.rows, command.cols)?;
+
+  // Read the slave PTY path and open it with O_CLOEXEC.
+  let mut name_buf = [0 as libc::c_char; 256];
+  // SAFETY: `ptsname_r` writes a NUL-terminated path into `name_buf`.
+  let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+  if rc != 0 {
+    return Err(format!(
+      "ptsname_r failed: {}",
+      std::io::Error::from_raw_os_error(rc)
+    ));
+  }
+  // SAFETY: `name_buf` is NUL-terminated from `ptsname_r`.
+  let slave_raw = unsafe {
+    libc::open(
+      name_buf.as_ptr(),
+      libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+    )
+  };
+  if slave_raw < 0 {
+    return Err(format!(
+      "cannot open slave pseudo-terminal: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  // SAFETY: `slave_raw` is a newly opened descriptor owned by us.
+  let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+  // Prepare non-blocking close-on-exec master duplicates for reader and writer.
+  let reader = dup_cloexec(master.as_raw_fd())?;
+  let writer = dup_cloexec(master.as_raw_fd())?;
+  set_nonblocking(writer.as_raw_fd())?;
+
+  let stdin_fd = dup_cloexec(slave.as_raw_fd())?;
+  let stdout_fd = dup_cloexec(slave.as_raw_fd())?;
+  let stderr_fd = slave;
+
+  let mut cmd = Command::new(&command.program);
+  cmd.args(&command.args);
+  cmd.current_dir(cwd);
+  for (key, value) in &command.env {
+    cmd.env(key, value);
+  }
+  cmd.stdin(Stdio::from(stdin_fd));
+  cmd.stdout(Stdio::from(stdout_fd));
+  cmd.stderr(Stdio::from(stderr_fd));
+
+  let ruleset_fd = ruleset.as_raw_fd();
+  // SAFETY: only async-signal-safe syscalls run in `pre_exec` (`setsid`,
+  // `ioctl(TIOCSCTTY)`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self`).
+  // `ruleset` stays open across `cmd.spawn()` and has `FD_CLOEXEC`.
+  unsafe {
+    cmd.pre_exec(move || {
+      if libc::setsid() < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      crate::sandbox::linux::apply_landlock_pre_exec(ruleset_fd)
+    });
+  }
+
+  let child = cmd
+    .spawn()
+    .map_err(|e| format!("cannot start {}: {e}", command.program))?;
+  drop(ruleset);
+
+  let pid = Some(child.id());
+  Ok(PtyTransport {
+    closed: AtomicBool::new(false),
+    master: Mutex::new(Some(MasterHandle::Fd(master))),
+    reader: Mutex::new(Some(Arc::new(reader))),
+    writer: Mutex::new(Some(Arc::new(writer))),
+    child: Arc::new(Mutex::new(ChildState {
+      child: ChildHandle::Std(child),
+      exit_code: None,
+      reaped: false,
+    })),
+    pid,
+  })
+}
+
 impl PtyTransport {
   /// Starts `command` on a new pseudo-terminal.
   pub fn spawn(command: &PtyCommand) -> Result<PtyTransport, String> {
@@ -212,6 +423,25 @@ impl PtyTransport {
       Some(dir) => dir.clone(),
       None => std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?,
     };
+
+    #[cfg(target_os = "linux")]
+    if let Some(ref policy) = command.sandbox {
+      return spawn_sandboxed_linux(command, &cwd, policy);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if command.sandbox.is_some() {
+      return Err("OS process sandboxing is not supported on this platform".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    let (program, args) = match &command.sandbox {
+      Some(policy) => crate::sandbox::wrap_seatbelt(policy, &command.program, &command.args)?,
+      None => (command.program.clone(), command.args.clone()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (program, args) = (command.program.clone(), command.args.clone());
+
     let system = native_pty_system();
     let pair = system
       .openpty(PtySize {
@@ -245,8 +475,8 @@ impl PtyTransport {
         .take_writer()
         .map_err(|e| format!("cannot write to the pseudo-terminal: {e}"))?,
     );
-    let mut argv: Vec<OsString> = vec![OsString::from(&command.program)];
-    argv.extend(command.args.iter().map(OsString::from));
+    let mut argv: Vec<OsString> = vec![OsString::from(&program)];
+    argv.extend(args.iter().map(OsString::from));
     let mut builder = CommandBuilder::from_argv(argv);
     // Checked last, right before the spawn.
     match std::fs::metadata(&cwd) {
@@ -269,11 +499,11 @@ impl PtyTransport {
     let pid = child.process_id();
     Ok(PtyTransport {
       closed: AtomicBool::new(false),
-      master: Mutex::new(Some(pair.master)),
+      master: Mutex::new(Some(MasterHandle::Portable(pair.master))),
       reader: Mutex::new(Some(reader)),
       writer: Mutex::new(Some(writer)),
       child: Arc::new(Mutex::new(ChildState {
-        child,
+        child: ChildHandle::Portable(child),
         exit_code: None,
         reaped: false,
       })),
@@ -476,14 +706,7 @@ impl ShellTransport for PtyTransport {
     let Some(master) = guard.as_ref() else {
       return Err("the session is closed".into());
     };
-    master
-      .resize(PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-      })
-      .map_err(|e| format!("cannot resize the terminal: {e}"))
+    master.resize(rows, cols)
   }
 
   fn close(&self) {
@@ -551,6 +774,7 @@ mod tests {
       env: Vec::new(),
       rows: 24,
       cols: 80,
+      sandbox: None,
     })
     .unwrap()
   }

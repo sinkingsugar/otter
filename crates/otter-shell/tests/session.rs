@@ -621,6 +621,7 @@ fn open_local(shell: &str) -> ShellSession {
     env: vec![("TERM".into(), "dumb".into())],
     rows: 24,
     cols: 80,
+    sandbox: None,
   })
   .unwrap();
   ShellSession::start(
@@ -793,6 +794,7 @@ fn open_without_cwd_starts_in_the_current_directory_not_home() {
     env: vec![("HOME".into(), home.str().into())],
     rows: 24,
     cols: 80,
+    sandbox: None,
   })
   .unwrap();
   let session = ShellSession::start(

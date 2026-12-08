@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 use otter_core::diagnostic::{Diagnostic, json_str};
+use otter_core::service::Services;
 use otter_core::{CancelToken, Catalog, Outcome};
 use otter_lang::{CallOptions, CheckReport, FsFiles, Program, RunReport, Source, render};
 
@@ -33,34 +34,29 @@ mod watch;
 
 const USAGE: &str = "usage:
   otter check [--json] [-I dir ...] <file> [key:value ...]
-  otter run [--json] [-I dir ...] <file> [key:value ...]
+  otter run [--json] [--sandbox | --sandbox-ro] [--sandbox-write dir ...] [--sandbox-deny-read path ...] [--no-network] [-I dir ...] <file> [key:value ...]
   otter watch [-I dir ...] <file> [key:value ...]
   otter describe <shard>
   otter search <text>
   otter catalog
-  otter tool [--allow-shell] <file> [arguments-json]";
+  otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file> [arguments-json]";
 
 fn base_catalog(include_shell: bool) -> Catalog {
-  let catalog = if include_shell {
-    Catalog::new(&[
-      otter_core::shards::CATALOG,
-      otter_io::CATALOG,
-      otter_text::CATALOG,
-      #[cfg(feature = "sqlite")]
-      otter_sqlite::CATALOG,
-      #[cfg(feature = "shell")]
-      otter_shell::CATALOG,
-    ])
-  } else {
-    Catalog::new(&[
-      otter_core::shards::CATALOG,
-      otter_io::CATALOG,
-      otter_text::CATALOG,
-      #[cfg(feature = "sqlite")]
-      otter_sqlite::CATALOG,
-    ])
+  #[cfg_attr(not(any(feature = "sqlite", feature = "shell")), allow(unused_mut))]
+  let mut catalogs = vec![
+    otter_core::shards::CATALOG,
+    otter_io::CATALOG,
+    otter_text::CATALOG,
+  ];
+  #[cfg(feature = "sqlite")]
+  catalogs.push(otter_sqlite::CATALOG);
+  #[cfg(feature = "shell")]
+  if include_shell {
+    catalogs.push(otter_shell::CATALOG);
   }
-  .expect("catalog");
+  #[cfg(not(feature = "shell"))]
+  let _ = include_shell;
+  let catalog = Catalog::new(&catalogs).expect("catalog");
   #[cfg(feature = "shell")]
   let catalog = if include_shell {
     catalog
@@ -116,8 +112,78 @@ fn wait_for_shell_cleanup() {
   let _ = otter_shell::wait_for_cleanup(std::time::Duration::from_secs(2));
 }
 
+#[derive(Default)]
+struct SandboxFlags {
+  sandbox: bool,
+  read_only: bool,
+  no_network: bool,
+  write: Vec<String>,
+  deny_read: Vec<String>,
+}
+
+impl SandboxFlags {
+  fn any(&self) -> bool {
+    self.sandbox
+      || self.read_only
+      || self.no_network
+      || !self.write.is_empty()
+      || !self.deny_read.is_empty()
+  }
+
+  fn build_services(&self) -> Result<Services, String> {
+    if self.read_only && !self.write.is_empty() {
+      return Err("--sandbox-ro cannot be combined with --sandbox-write".into());
+    }
+    #[cfg(not(feature = "shell"))]
+    {
+      if self.any() {
+        return Err("--sandbox options require otter built with the `shell` feature".into());
+      }
+      Ok(Services::default())
+    }
+    #[cfg(feature = "shell")]
+    {
+      let mut services = Services::default();
+      if !self.any() {
+        // Unconfined ratchet slot: zero overhead unless the script calls
+        // `Process.Sandbox(...)`.
+        services.insert(otter_shell::ProcessSandbox::unconfined());
+        return Ok(services);
+      }
+      let mut policy = if self.read_only {
+        otter_shell::SandboxPolicy::read_only()
+      } else if self.write.is_empty() {
+        let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+        otter_shell::SandboxPolicy::within(cwd).map_err(|e| format!("--sandbox: {e}"))?
+      } else {
+        let mut iter = self.write.iter();
+        let first = iter.next().expect("non-empty write");
+        let mut p = otter_shell::SandboxPolicy::within(first)
+          .map_err(|e| format!("--sandbox-write {first:?}: {e}"))?;
+        for extra in iter {
+          p = p
+            .allow_write(extra)
+            .map_err(|e| format!("--sandbox-write {extra:?}: {e}"))?;
+        }
+        p
+      };
+      for path in &self.deny_read {
+        policy = policy
+          .deny_read(path)
+          .map_err(|e| format!("--sandbox-deny-read {path:?}: {e}"))?;
+      }
+      if self.no_network {
+        policy = policy.no_network();
+      }
+      services.insert(otter_shell::ProcessSandbox::from_policy(policy));
+      Ok(services)
+    }
+  }
+}
+
 struct Options {
   json: bool,
+  sandbox: SandboxFlags,
   file: String,
   defines: HashMap<String, String>,
   include_paths: Vec<std::path::PathBuf>,
@@ -134,6 +200,7 @@ impl Options {
 
 fn options(args: &[String]) -> Result<Options, String> {
   let mut json = false;
+  let mut sandbox = SandboxFlags::default();
   let mut file = None;
   let mut defines = HashMap::new();
   let mut include_paths = Vec::new();
@@ -141,6 +208,17 @@ fn options(args: &[String]) -> Result<Options, String> {
   while let Some(arg) = args.next() {
     match arg.as_str() {
       "--json" => json = true,
+      "--sandbox" => sandbox.sandbox = true,
+      "--sandbox-ro" => sandbox.read_only = true,
+      "--no-network" => sandbox.no_network = true,
+      "--sandbox-write" => match args.next() {
+        Some(dir) => sandbox.write.push(dir.clone()),
+        None => return Err("--sandbox-write needs a directory".into()),
+      },
+      "--sandbox-deny-read" => match args.next() {
+        Some(path) => sandbox.deny_read.push(path.clone()),
+        None => return Err("--sandbox-deny-read needs a path".into()),
+      },
       "-I" => match args.next() {
         Some(dir) => include_paths.push(dir.into()),
         None => return Err("-I needs a directory".into()),
@@ -159,6 +237,7 @@ fn options(args: &[String]) -> Result<Options, String> {
   }
   Ok(Options {
     json,
+    sandbox,
     file: file.ok_or("missing file")?,
     defines,
     include_paths,
@@ -228,12 +307,13 @@ fn run(o: &Options) -> Result<ExitCode, String> {
 }
 
 fn run_on(program: &Program, o: &Options) -> Result<ExitCode, String> {
+  let services = o.sandbox.build_services()?;
   let cancel = CancelToken::new();
   let signal = spawn_interrupt_watcher(cancel.clone());
   let (result, log) = if o.json {
-    otter_core::log::capture(|| program.run_with_cancel(&cancel))
+    otter_core::log::capture(|| program.run_with_services(&services, &cancel))
   } else {
-    (program.run_with_cancel(&cancel), Vec::new())
+    (program.run_with_services(&services, &cancel), Vec::new())
   };
   let interrupted = cancel.is_cancelled();
   signal.abort();
@@ -346,17 +426,24 @@ fn run_json(
   )
 }
 
-/// `otter tool [--allow-shell] <file> [arguments]`: loads a tool
-/// (`otter_lang::Tool`); with no arguments prints its definition as JSON,
-/// else calls it with the arguments (a JSON object) and prints its output,
-/// the log on stderr. Excludes `otter-shell` by default so tool calls keep
-/// their `FsAccess::within` confinement unless `--allow-shell` is given.
+/// `otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file> [arguments]`:
+/// loads a tool (`otter_lang::Tool`); with no arguments prints its definition
+/// as JSON, else calls it with the arguments (a JSON object) and prints its
+/// output, the log on stderr. Excludes `otter-shell` by default so tool calls
+/// keep their `FsAccess::within` confinement; when `--allow-shell` is given,
+/// spawned processes and PTY shells are sandboxed to the tool's working
+/// directory via a root `ProcessSandbox` (further tightened by `--sandbox-ro`
+/// and `--no-network`).
 fn tool(args: &[String]) -> Result<ExitCode, String> {
   let mut allow_shell = false;
+  let mut sandbox_ro = false;
+  let mut no_network = false;
   let mut rest = Vec::new();
   for arg in args {
     match arg.as_str() {
       "--allow-shell" => allow_shell = true,
+      "--sandbox-ro" => sandbox_ro = true,
+      "--no-network" => no_network = true,
       a if a.starts_with("--") && rest.is_empty() => {
         return Err(format!("unknown option {a}"));
       }
@@ -386,17 +473,36 @@ fn tool(args: &[String]) -> Result<ExitCode, String> {
     );
     return Ok(ExitCode::SUCCESS);
   };
+  let working_dir = std::env::current_dir()
+    .map(|d| d.display().to_string())
+    .unwrap_or_default();
   let input = otter_lang::ToolInput::from_json(arguments)
     .map_err(|e| e.to_string())?
-    .with_working_dir(
-      std::env::current_dir()
-        .map(|d| d.display().to_string())
-        .unwrap_or_default(),
-    );
+    .with_working_dir(working_dir.clone());
+  #[cfg_attr(not(feature = "shell"), allow(unused_mut))]
+  let mut services = Services::default();
+  #[cfg(feature = "shell")]
+  if allow_shell {
+    // Confine `Process.*` and `Shell.*` to `working_dir`, matching `Tool`'s
+    // default `FsAccess::within(working_dir)` confinement.
+    let mut policy = if sandbox_ro || working_dir.is_empty() {
+      otter_shell::SandboxPolicy::read_only()
+    } else {
+      otter_shell::SandboxPolicy::within(&working_dir)
+        .map_err(|e| format!("--allow-shell sandbox: {e}"))?
+    };
+    if no_network {
+      policy = policy.no_network();
+    }
+    services.insert(otter_shell::ProcessSandbox::from_policy(policy));
+  }
+  #[cfg(not(feature = "shell"))]
+  let _ = (sandbox_ro, no_network);
   let cancel = CancelToken::new();
   let signal = spawn_interrupt_watcher(cancel.clone());
   let options = CallOptions {
     cancel: Some(cancel),
+    services,
     ..CallOptions::default()
   };
   let res = tool.call_with(&input, &options);
@@ -428,7 +534,12 @@ fn tool(args: &[String]) -> Result<ExitCode, String> {
 fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let result = match args.first().map(String::as_str) {
-    Some("check") => options(&args[1..]).and_then(|o| check(&o)),
+    Some("check") => options(&args[1..]).and_then(|o| {
+      if o.sandbox.any() {
+        return Err("check does not support --sandbox / --no-network options".into());
+      }
+      check(&o)
+    }),
     Some("run") => options(&args[1..]).and_then(|o| run(&o)),
     Some("watch") => options(&args[1..]).and_then(|o| {
       if o.json {

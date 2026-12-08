@@ -1,25 +1,37 @@
-//! Otter process execution ([`process`]) and persistent interactive PTY shell
-//! sessions (`session`, enabled by the default `pty` feature). Native only
-//! (tested on Unix; Windows paths compile for `cmd.exe`/PowerShell/ConPTY and
-//! are not yet covered by CI).
+//! Otter process execution ([`process`]), OS sandboxing ([`sandbox`]), host
+//! execution hooks ([`host`]), and persistent interactive PTY shell sessions
+//! (`session`, enabled by the default `pty` feature). Native only (tested on
+//! Unix; Windows paths compile for `cmd.exe`/PowerShell/ConPTY and are not yet
+//! covered by CI; mobile Apple targets compile without local process spawning
+//! so hosts can back `Process.*` and `Shell.*` via [`ProcessHost`]).
 //!
 //! Kept separate from `otter-io` so hosts that register HTTP and filesystem
 //! shards do not implicitly grant arbitrary command execution.
 //!
 //! Working directory resolution respects the mesh's `FsAccess` service when
 //! present (defaulting to `FsAccess::root()` when confined, and validating
-//! explicit `cwd` paths against it). Note that `FsAccess` only governs the
-//! working directory chosen for the child; it does not OS-sandbox what an
-//! executed program can read or write.
+//! explicit `cwd` paths against it). OS confinement of spawned children is
+//! governed by the mesh's [`ProcessSandbox`] service and each shard's optional
+//! `sandbox:` parameter (plus the one-way `Process.Sandbox` ratchet shard).
 
 mod common;
+pub mod host;
 pub mod process;
+pub mod sandbox;
 #[cfg(feature = "pty")]
 pub mod session;
 
 pub use common::wait_for_cleanup;
+pub use host::{
+  BoxFuture, ProcessDecision, ProcessHost, ProcessHostService, ProcessOutput, ProcessRequest,
+};
+#[cfg(feature = "pty")]
+pub use host::{ShellDecision, ShellRequest};
+pub use sandbox::{
+  ProcessSandbox, SandboxPolicy, os_network_sandbox_supported, os_sandbox_supported,
+};
 
-/// The one-shot `Process.*` shards.
+/// The one-shot `Process.*` shards (including `Process.Sandbox`).
 pub static PROCESS_CATALOG: &[&otter_core::ShardType] = process::CATALOG;
 
 /// The persistent PTY `Shell.*` shards.
@@ -42,6 +54,7 @@ pub static CATALOG: &[&otter_core::ShardType] = &[
   &process::ENV,
   &process::CWD,
   &process::WHICH,
+  &sandbox::SANDBOX,
   #[cfg(feature = "pty")]
   &session::OPEN,
   #[cfg(feature = "pty")]

@@ -9,6 +9,7 @@ How a Rust program (the host) adds its own shards and runs Otter scripts on them
 - `otter-io` (native only): the shared Tokio runtime, `spawn` for async work and `spawn_blocking` for blocking work, and the `Http.Get`, `Http.Post` and `FS.*` shards.
 - `otter-text` (native and wasm): regular expressions, hashes, `UUID` and `NanoID`, the text shards that need third-party crates.
 - `otter-sqlite` (native only: desktop and iOS): `Db.Query`, read-only queries of existing SQLite databases (§3, "Databases while running"). It bundles SQLite through rusqlite 0.41 (`libsqlite3-sys` 0.39); a host that links rusqlite itself must use the same line, since two `libsqlite3-sys` versions cannot link into one binary. Building it needs a C compiler for the target (Xcode's for iOS).
+- `otter-shell` (native only): one-shot process execution (`Process.Run`, `Process.Shell`, `Process.Env`, `Process.Cwd`, `Process.Which`), persistent interactive PTY sessions (`Shell.*`, behind the default-on `pty` feature), OS process sandboxing (`ProcessSandbox`, `Process.Sandbox`, `sandbox:`), and the `ProcessHost` execution hook (§7). Kept separate from `otter-io` so hosts never grant command execution implicitly.
 
 Depend on them by path or git. Host shards live in the host's own crate, and nothing in this repository needs to know about them.
 
@@ -362,6 +363,61 @@ match tool.call_with(&input, &options) {
 - **What a tool may use** is the catalog it loads with: a host's list of forbidden shards is a smaller catalog. `effects()` reports what a call may do (I/O, waiting, the clock, randomness, undeclared host effects), inferred through everything the function calls; a tool with `Effects::NONE` only computes. Effects are declared by shards, a trusted contract, not a sandbox.
 - **Calling:** each call runs the function, composed once at load, on a fresh mesh on the calling thread, and blocks until it finishes, fails, is cancelled (`CallOptions::cancel`, an `otter_core::CancelToken` cancelled from any thread) or times out; `services` go into the call's mesh (§2). With a cancellation token, a time limit or `fuel` (a bound on the work, in engine dispatches and VM instructions plus a unit per byte native shards allocate), the call runs metered (`otter_core::Budget`, `Mesh::tick_budgeted`): they are checked every 4,096 units, so even a loop that never suspends stops. The metered engine is slower on compute-heavy code (measured +30 to +65 percent on simple VM operations, about three times on constructors), and a call with none of the three runs unmetered; the plain runtime pays nothing for budgets. A call is done when its function is: wires it spawned are cancelled when it returns. From async code call it on a blocking thread (`tokio::task::spawn_blocking`). A `Tool` is cheap to clone and `Send + Sync`; calls are independent and may run concurrently. While the function waits the calling thread sleeps (`Mesh::wait`), and wakes when the I/O completes (its waker fires, from any thread), a timed `Pause` is due, the time limit passes or the token is cancelled: a waiting call costs no CPU, and a cancellation ends it at once.
 - **Files:** a call is confined to its `working-dir` by default: unless `CallOptions::services` holds an `FsAccess`, the call gets `FsAccess::within(working_dir)`, or no file access when the working directory is empty or does not exist. Tools are usually written by models, which rarely scope their own files; a host that wants another policy inserts it (`FsAccess::unrestricted()`, `read_only()`, another root). `otter tool` passes the current directory.
-- **The command line:** `otter tool [--allow-shell] <file>` prints the definition as JSON; `otter tool [--allow-shell] <file> '<json arguments>'` calls it, printing the output on standard output and the log on standard error. By default `otter tool` omits `otter-shell` (`Process.*` and `Shell.*`) so tool calls stay within the `FsAccess::within` confinement above; pass `--allow-shell` only for trusted tools (remembering that `FsAccess` only chooses a child's working directory and does not OS-sandbox what a subprocess touches). The `otter` binary has TLS by default (its `tls` feature, `otter-io`'s `rustls-ring`); `otter-io` itself has none by default, so an embedding host picks `rustls-ring` or `native-tls`.
+- **The command line:** `otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file>` prints the definition as JSON; `otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file> '<json arguments>'` calls it, printing the output on standard output and the log on standard error. By default `otter tool` omits `otter-shell` (`Process.*` and `Shell.*`) so tool calls stay within the `FsAccess::within` confinement above; when `--allow-shell` is passed, `otter tool` installs a root `ProcessSandbox` confined to `working-dir` (tightened by `--sandbox-ro` and `--no-network`) so spawned processes and PTY shells obey OS-level write confinement too. The `otter` binary has TLS by default (its `tls` feature, `otter-io`'s `rustls-ring`); `otter-io` itself has none by default, so an embedding host picks `rustls-ring` or `native-tls`.
 
 `crates/otter-lang/tests/lang.rs` (`mod tools`) covers loading, definitions, calls, failures, cancellation, time limits and effects; [`examples/tools/flights`](../examples/tools/flights/README.md) holds two real tools.
+
+## 7. Process sandboxing and `ProcessHost` (`otter-shell`)
+
+`otter-shell` separates **policy** (`ProcessSandbox`, `SandboxPolicy`, `Process.Sandbox`, `sandbox:`) from **execution/interception** (`ProcessHost`, `ProcessHostService`). When neither service is installed and no `sandbox:` argument is given, `Process.Run`, `Process.Shell` and `Shell.Open` run unconfined with zero extra overhead.
+
+### Policy and built-in OS sandboxing
+
+- **Per-call `sandbox:` parameter** on `Process.Run`, `Process.Shell` and `Shell.Open`:
+  - `false` (default when no root policy is active): unconfined.
+  - `true`: confines writes to the resolved working directory (`cwd`), keeping reads open and standard devices (`/dev/null`, `/dev/zero`, PTYs) writable.
+  - Table `{write: [String] read-only: Bool deny-read: [String] network: Bool}`: explicit write roots (each checked against `FsAccess` so read-only grants cannot become writable), `read-only: true` (blocks all filesystem writes outside standard devices), `deny-read` (blocks reads of listed files/directories), and `network: false`.
+- **Root `ProcessSandbox` service**: insert `ProcessSandbox::within(dir)?`, `ProcessSandbox::read_only()`, `ProcessSandbox::from_policy(policy)` or `ProcessSandbox::unconfined()` into `mesh.services_mut()`, `CallOptions::services`, or `Program::run_with_services`. When a root policy is active, it applies transparently to every `Process.Run`, `Process.Shell` and `Shell.Open` in the mesh (including `@include`d files and spawned sub-wires). Per-shard `sandbox:` arguments can only **tighten** the active root policy; attempting to widen writable paths, disable `read-only`, re-enable `network`, or pass `sandbox: false` fails at activation.
+- **`Process.Sandbox([policy])` one-way ratchet shard**: lets a script set or tighten the mesh's `ProcessSandbox` service in place (passing its input through unchanged). Cannot loosen an earlier call or host-installed root policy. Requires a `ProcessSandbox` service on the mesh (`otter run` and `otter watch` insert `ProcessSandbox::unconfined()` by default when no CLI sandbox flag is given; embedders calling `Program::run` directly should use `Program::run_with_services` with `ProcessSandbox::unconfined()` or a root policy when scripts may call `Process.Sandbox`).
+- **Built-in OS enforcement (fail-closed):**
+  - **macOS:** wraps execution with `/usr/bin/sandbox-exec -p <profile> -- ...` (Seatbelt SBPL), enforcing write confinement, `read-only`, `deny-read`, and `(deny network*)`.
+  - **Linux:** builds a close-on-exec Landlock ruleset descriptor in the parent before `fork` and applies `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self` in an async-signal-safe `pre_exec` (for both one-shot `tokio::process::Command` and a direct `posix_openpt` PTY path for `Shell.Open`). Supports Landlock ABI v1+ filesystem write confinement, top-down tree-complement `deny-read` (failing closed if a nonexistent `deny-read` path lies inside a writable directory), and ABI v4+ TCP bind/connect restriction (plus ABI v6 abstract Unix socket scoping; note that Landlock restricts TCP rather than UDP). Fails closed when Landlock or ABI v4+ (`network: false`) is unavailable.
+  - **Other platforms:** fails closed with an error if a sandbox policy is requested without a `ProcessHost` taking over enforcement.
+- **CLI flags:** `otter run` accepts `--sandbox`, `--sandbox-ro`, `--sandbox-write <dir>`, `--sandbox-deny-read <path>` and `--no-network`; `otter tool --allow-shell` automatically confines processes to `working-dir` and accepts `--sandbox-ro` and `--no-network`.
+
+### Host execution hook (`ProcessHost`)
+
+An embedding host can register `ProcessHostService::new(impl ProcessHost)` on the mesh to inspect, approve asynchronously, rewrite (e.g., into a container/VM/custom sandbox), handle directly (remote/SSH/virtual execution), or deny every `Process.Run`, `Process.Shell` and `Shell.Open` call:
+
+```rust
+use otter_core::service::Services;
+use otter_io::runtime::CancellationToken;
+use otter_shell::{
+  BoxFuture, ProcessDecision, ProcessHost, ProcessHostService, ProcessRequest, ProcessSandbox,
+};
+
+struct ApprovalHost;
+
+impl ProcessHost for ApprovalHost {
+  fn prepare_process<'a>(
+    &'a self,
+    request: &'a ProcessRequest,
+    cancel: CancellationToken,
+  ) -> BoxFuture<'a, Result<ProcessDecision, String>> {
+    Box::pin(async move {
+      // Inspect `request.program`, `request.args`, `request.cwd`, `request.sandbox`, etc.
+      // Race any async approval/RPC against `cancel.cancelled()`.
+      let _ = (request, cancel);
+      Ok(ProcessDecision::Allow)
+    })
+  }
+}
+
+let mut services = Services::default();
+services.insert(ProcessSandbox::read_only());
+services.insert(ProcessHostService::new(ApprovalHost));
+```
+
+- `ProcessDecision`: `Allow`, `Rewrite { program, args, raw_tail, env, cwd, apply_builtin_sandbox }`, `Handled(ProcessOutput)` (bypasses local spawn completely), or `Deny(reason)`.
+- `ShellDecision` (with feature `pty`): `Allow`, `Rewrite { program, args, dialect, env, cwd, apply_builtin_sandbox }`, `Transport { transport: Arc<dyn ShellTransport>, dialect }` (supplies a custom remote/virtual PTY transport), or `Deny(reason)`.
+- **Mobile targets (iOS/tvOS/visionOS/watchos):** `portable-pty` and local OS process spawning are compiled out; hosts on those targets register a `ProcessHost` returning `ProcessDecision::Handled` / `ShellDecision::Transport` so the same scripts run transparently over remote transports.

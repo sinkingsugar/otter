@@ -26,12 +26,24 @@ use otter_core::signature::{Effects, Lifetime};
 use otter_core::{
   Args, Composed, Error, Flow, Result, Shape, ShardType, Table, Type, Var, shard_doc,
 };
-use otter_io::runtime::{IoTask, spawn_blocking};
+use otter_io::runtime::{IoTask, runtime, spawn, spawn_blocking};
 
 use super::SESSION;
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use super::pty::{PtyCommand, PtyTransport};
 use super::shell::{DEFAULT_BUFFER_LIMIT, Dialect, ONE_LINE, Reply, ShellSession, Timing};
+use super::transport::ShellTransport;
 use crate::common::{CleanupGuard, duration_from_secs, resolve_cwd};
+use crate::host::{ProcessHostService, ShellDecision, ShellRequest};
+use crate::sandbox::{
+  CompiledSandbox, ProcessSandbox, SANDBOX_PARAM, compose_optional_sandbox, eval_optional_sandbox,
+  precheck_sandbox, resolve_effective_policy,
+};
 
 const OPERAND: Forms = Forms::LITERAL.or(Forms::VARIABLE);
 const SESSION_TYPES: &[TypeName] = &[TypeName::Object(&SESSION)];
@@ -272,6 +284,7 @@ static OPEN_PARAMS: &[ParamDecl] = &[
     SECONDS,
     Requirement::Default(DefaultValue::Int(10)),
   ),
+  SANDBOX_PARAM,
 ];
 
 /// Environment variables: constant (checked at compose) or a table variable
@@ -323,6 +336,7 @@ pub struct OpenCompiled {
   rows: u16,
   cols: u16,
   timeout: Seconds,
+  sandbox: Option<CompiledSandbox>,
 }
 
 pub struct Open;
@@ -338,7 +352,7 @@ impl AsyncShard for Open {
       "Starts a persistent interactive shell on a pseudo-terminal and outputs the session."
     ),
     shard_doc!(
-      "The shell keeps its state (directory, variables, functions, background jobs) across `Shell.Exec` calls. The session sets a unique prompt marker, turns terminal echo, canonical line input (so long command lines are not cut; Ctrl-C still interrupts, but Ctrl-D is no end of input) and line editing off and keeps history out of the user's file, then waits for the prompt. Supported shells: bash, zsh, dash and other POSIX `sh` (ash, ksh), `cmd.exe` and PowerShell; fish, nu and tcsh are not (their prompt and status syntax differ). The shell ends when the session is closed (`Shell.Close`) or its last reference is dropped. Note that `FsAccess` only chooses the working directory: the shell itself is not sandboxed."
+      "The shell keeps its state (directory, variables, functions, background jobs) across `Shell.Exec` calls. The session sets a unique prompt marker, turns terminal echo, canonical line input (so long command lines are not cut; Ctrl-C still interrupts, but Ctrl-D is no end of input) and line editing off and keeps history out of the user's file, then waits for the prompt. Supported shells: bash, zsh, dash and other POSIX `sh` (ash, ksh), `cmd.exe` and PowerShell; fish, nu and tcsh are not (their prompt and status syntax differ). The shell ends when the session is closed (`Shell.Close`) or its last reference is dropped. Confinement is governed by the mesh's `ProcessSandbox` service and the optional `sandbox` parameter."
     ),
     OPEN_PARAMS,
     InputDesc::Ignored,
@@ -423,6 +437,7 @@ impl AsyncShard for Open {
     let rows = dim("rows")?;
     let cols = dim("cols")?;
     let timeout = Seconds::compose(args, "timeout", shard, false, ctx)?;
+    let sandbox = compose_optional_sandbox(args, shard, ctx)?;
     Ok(Composed {
       compiled: OpenCompiled {
         shell,
@@ -432,6 +447,7 @@ impl AsyncShard for Open {
         rows,
         cols,
         timeout,
+        sandbox,
       },
       output: SESSION.to_type(),
     })
@@ -476,18 +492,45 @@ impl AsyncShard for Open {
     let (rows, cols) = (c.rows, c.cols);
     // Owned by the operation, so releasing the instance cannot release it.
     let access = FsAccess::of(ctx.services());
+    let root_sandbox = ProcessSandbox::of(ctx.services()).and_then(|svc| svc.policy());
+    let shard_sandbox = eval_optional_sandbox(c.sandbox.as_ref(), ctx, shard)?;
+    precheck_sandbox(root_sandbox.as_ref(), shard_sandbox.as_ref(), shard)?;
+    let host = ProcessHostService::of(ctx.services());
     // Entered before the task is spawned and held until it ends, so a
     // host waiting for cleanup never sees zero while a shell starts.
     let op_guard = CleanupGuard::enter();
-    Ok(spawn_blocking(move |cancel| {
+    Ok(spawn(move |cancel| async move {
       let _op_guard = op_guard;
-      let cancelled = || cancel.is_cancelled();
-      // Always explicit (the process's current directory when unconfined
-      // and not given): `portable-pty` would otherwise start in `$HOME`.
-      let cwd = resolve_cwd(&access, cwd.as_deref()).map_err(|m| format!("{shard}: {m}"))?;
-      let program = program.unwrap_or_else(default_shell);
-      let dialect = Dialect::of_shell(&program);
-      let args = shell_args.unwrap_or_else(|| {
+      let cancelled_err = || format!("{shard}: cancelled");
+      if cancel.is_cancelled() {
+        return Err(cancelled_err());
+      }
+      // Resolve working directory and effective sandbox off the async worker.
+      let resolving = runtime().spawn_blocking(move || {
+        // Always explicit (the process's current directory when unconfined
+        // and not given): `portable-pty` would otherwise start in `$HOME`.
+        let dir = resolve_cwd(&access, cwd.as_deref())?;
+        let sandbox = if root_sandbox.is_none() && shard_sandbox.is_none() {
+          None
+        } else {
+          resolve_effective_policy(root_sandbox.as_ref(), shard_sandbox.as_ref(), &access, &dir)?
+        };
+        Ok::<_, String>((dir, sandbox))
+      });
+      let (mut cwd, mut effective_sandbox) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_err()),
+        resolved = resolving => resolved
+          .map_err(|e| format!("{shard}: resolving the working directory failed: {e}"))?
+          .map_err(|m| format!("{shard}: {m}"))?,
+      };
+      if cancel.is_cancelled() {
+        return Err(cancelled_err());
+      }
+
+      let mut program = program.unwrap_or_else(default_shell);
+      let mut dialect = Dialect::of_shell(&program);
+      let mut args = shell_args.unwrap_or_else(|| {
         dialect
           .default_args()
           .iter()
@@ -507,31 +550,158 @@ impl AsyncShard for Open {
           env.push((key.to_string(), value.to_string()));
         }
       }
-      if cancelled() {
-        return Err(format!("{shard}: cancelled"));
+
+      let mut custom_transport: Option<Arc<dyn ShellTransport>> = None;
+      if let Some(host) = host {
+        let request = ShellRequest {
+          program: program.clone(),
+          args: args.clone(),
+          dialect,
+          cwd: cwd.clone(),
+          env: env.clone(),
+          rows,
+          cols,
+          timeout,
+          sandbox: effective_sandbox.clone(),
+        };
+        let decision = tokio::select! {
+          biased;
+          _ = cancel.cancelled() => return Err(cancelled_err()),
+          res = host.prepare_shell(&request, cancel.clone()) => {
+            res.map_err(|m| format!("{shard}: {m}"))?
+          }
+        };
+        if cancel.is_cancelled() {
+          return Err(cancelled_err());
+        }
+        match decision {
+          ShellDecision::Allow => {}
+          ShellDecision::Rewrite {
+            program: new_program,
+            args: new_args,
+            dialect: new_dialect,
+            env: new_env,
+            cwd: new_cwd,
+            apply_builtin_sandbox,
+          } => {
+            program = new_program;
+            args = new_args;
+            if let Some(d) = new_dialect {
+              dialect = d;
+            }
+            if let Some(e) = new_env {
+              env = e;
+            }
+            if let Some(c) = new_cwd {
+              cwd = c;
+            }
+            if !apply_builtin_sandbox {
+              effective_sandbox = None;
+            }
+          }
+          ShellDecision::Transport {
+            transport,
+            dialect: new_dialect,
+          } => {
+            if let Some(d) = new_dialect {
+              dialect = d;
+            }
+            custom_transport = Some(transport);
+          }
+          ShellDecision::Deny(reason) => {
+            return Err(format!("{shard}: {reason}"));
+          }
+        }
       }
-      // `PtyTransport::spawn` checks the directory again right before it
-      // starts the shell.
-      let transport = PtyTransport::spawn(&PtyCommand {
-        program: program.clone(),
-        args,
-        cwd: Some(cwd),
-        env,
-        rows,
-        cols,
-      })
-      .map_err(|m| format!("{shard}: {m}"))?;
-      let session = ShellSession::start(
-        Arc::new(transport),
-        dialect,
-        timeout,
-        DEFAULT_BUFFER_LIMIT,
-        &cancelled,
-      )
-      .map_err(|m| format!("{shard}: {program}: {m}"))?;
-      Ok(Var::object(session))
+
+      let cancel_for_start = cancel.clone();
+      let starting = runtime().spawn_blocking(move || {
+        let cancelled = || cancel_for_start.is_cancelled();
+        if cancelled() {
+          return Err(format!("{shard}: cancelled"));
+        }
+        let transport: Arc<dyn ShellTransport> = match custom_transport {
+          Some(transport) => transport,
+          None => spawn_local_pty(
+            shard,
+            program.clone(),
+            args,
+            cwd,
+            env,
+            rows,
+            cols,
+            effective_sandbox,
+          )?,
+        };
+        let session = ShellSession::start(
+          transport,
+          dialect,
+          timeout,
+          DEFAULT_BUFFER_LIMIT,
+          &cancelled,
+        )
+        .map_err(|m| format!("{shard}: {program}: {m}"))?;
+        Ok(Var::object(session))
+      });
+      starting
+        .await
+        .map_err(|e| format!("{shard}: starting shell failed: {e}"))?
     }))
   }
+}
+
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_local_pty(
+  shard: &str,
+  program: String,
+  args: Vec<String>,
+  cwd: std::path::PathBuf,
+  env: Vec<(String, String)>,
+  rows: u16,
+  cols: u16,
+  sandbox: Option<crate::sandbox::SandboxPolicy>,
+) -> std::result::Result<Arc<dyn ShellTransport>, String> {
+  // `PtyTransport::spawn` checks the directory again right before it
+  // starts the shell.
+  let transport = PtyTransport::spawn(&PtyCommand {
+    program,
+    args,
+    cwd: Some(cwd),
+    env,
+    rows,
+    cols,
+    sandbox,
+  })
+  .map_err(|m| format!("{shard}: {m}"))?;
+  Ok(Arc::new(transport))
+}
+
+#[cfg(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_local_pty(
+  shard: &str,
+  _program: String,
+  _args: Vec<String>,
+  _cwd: std::path::PathBuf,
+  _env: Vec<(String, String)>,
+  _rows: u16,
+  _cols: u16,
+  _sandbox: Option<crate::sandbox::SandboxPolicy>,
+) -> std::result::Result<Arc<dyn ShellTransport>, String> {
+  Err(format!(
+    "{shard}: local PTY spawning is not supported on this platform; register a ProcessHost service"
+  ))
 }
 
 /// `bash` from PATH, else `/bin/sh`; `cmd.exe` on Windows.

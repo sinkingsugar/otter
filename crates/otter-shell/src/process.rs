@@ -49,15 +49,46 @@
 //! `Http.*` and `FS.*`); stdout and stderr are collected whole in memory,
 //! bounded together by `max-output`.
 
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use std::ffi::OsString;
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::common::{CleanupGuard, duration_from_secs, resolve_cwd};
+use crate::host::{
+  ProcessDecision, ProcessHost, ProcessHostService, ProcessOutput, ProcessRequest,
+};
+use crate::sandbox::{
+  CompiledSandbox, ProcessSandbox, SANDBOX_PARAM, SandboxPolicy, SandboxSpec,
+  compose_optional_sandbox, eval_optional_sandbox, precheck_sandbox, resolve_effective_policy,
+};
 
 use otter_core::compose::ComposeCtx;
 use otter_core::describe::{
@@ -76,6 +107,12 @@ use otter_core::{
   Args, Composed, Error, Result, Shape, ShardType, Table, Type, TypeDesc, Var, shard_doc,
 };
 use otter_io::runtime::{CancellationToken, IoTask, runtime, spawn, spawn_blocking};
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const STRING: &[TypeName] = &[TypeName::String];
@@ -200,6 +237,7 @@ static RUN_PARAMS: &[ParamDecl] = &[
   BYTES_PARAM,
   STREAM_PARAM,
   MAX_OUTPUT_PARAM,
+  SANDBOX_PARAM,
 ];
 
 static SHELL_PARAMS: &[ParamDecl] = &[
@@ -229,6 +267,7 @@ static SHELL_PARAMS: &[ParamDecl] = &[
   BYTES_PARAM,
   STREAM_PARAM,
   MAX_OUTPUT_PARAM,
+  SANDBOX_PARAM,
 ];
 
 const OUTPUT_DOC: &str = shard_doc!(
@@ -378,6 +417,7 @@ pub struct Common {
   /// The most bytes of stdout and stderr together; 0 for no limit.
   max_output: usize,
   reply: Reply,
+  sandbox: Option<CompiledSandbox>,
 }
 
 /// Composes the shared parameters; returns them and the output type.
@@ -455,6 +495,7 @@ fn compose_common(
   } else {
     (body, None)
   };
+  let sandbox = compose_optional_sandbox(args, shard, ctx)?;
   Ok((
     Common {
       cwd,
@@ -467,6 +508,7 @@ fn compose_common(
         full,
         stream,
       },
+      sandbox,
     },
     output,
   ))
@@ -488,6 +530,9 @@ struct Spec {
   reply: Reply,
   stdin: Option<Vec<u8>>,
   access: Arc<FsAccess>,
+  root_sandbox: Option<SandboxPolicy>,
+  shard_sandbox: Option<SandboxSpec>,
+  host: Option<Arc<dyn ProcessHost>>,
 }
 
 /// Reads the shared parameters at activation into a [`Spec`].
@@ -531,6 +576,10 @@ fn spec(
     None => None,
     Some(op) => Some(timeout_of(&op.get(ctx)).map_err(fail)?),
   };
+  let root_sandbox = ProcessSandbox::of(ctx.services()).and_then(|svc| svc.policy());
+  let shard_sandbox = eval_optional_sandbox(common.sandbox.as_ref(), ctx, shard)?;
+  precheck_sandbox(root_sandbox.as_ref(), shard_sandbox.as_ref(), shard)?;
+  let host = ProcessHostService::of(ctx.services());
   Ok(Spec {
     shard,
     program,
@@ -544,6 +593,9 @@ fn spec(
     reply: common.reply,
     stdin,
     access: FsAccess::of(ctx.services()),
+    root_sandbox,
+    shard_sandbox,
+    host,
   })
 }
 
@@ -775,7 +827,31 @@ impl AsyncShard for Shell {
 
 // --- the execution engine ---
 
+fn emit(line: &[u8]) {
+  let line = line.strip_suffix(b"\r").unwrap_or(line);
+  otter_core::log::emit(String::from_utf8_lossy(line).into_owned());
+}
+
+fn emit_all_lines(bytes: &[u8]) {
+  let mut start = 0usize;
+  for (i, &b) in bytes.iter().enumerate() {
+    if b == b'\n' {
+      emit(&bytes[start..i]);
+      start = i + 1;
+    }
+  }
+  if start < bytes.len() {
+    emit(&bytes[start..]);
+  }
+}
+
 /// Why reading or writing the child's pipes stopped early.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 enum Stop {
   Io(std::io::Error),
   /// stdout and stderr together passed `max-output`.
@@ -783,12 +859,24 @@ enum Stop {
 }
 
 /// The bytes stdout and stderr may still bring, shared by both readers.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 struct Budget {
   /// 0 for no limit.
   limit: usize,
   used: AtomicUsize,
 }
 
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 impl Budget {
   /// Counts `n` more bytes: false once the total passes the limit.
   fn take(&self, n: usize) -> bool {
@@ -800,6 +888,12 @@ impl Budget {
 /// Reads a pipe to its end; with `stream`, logs each line as it completes
 /// (and a last line without a newline at the end). Stops with
 /// [`Stop::TooMuch`] once both pipes together passed `budget`.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 async fn collect<R: AsyncRead + Unpin>(
   pipe: Option<R>,
   stream: bool,
@@ -837,13 +931,14 @@ async fn collect<R: AsyncRead + Unpin>(
   Ok(out)
 }
 
-fn emit(line: &[u8]) {
-  let line = line.strip_suffix(b"\r").unwrap_or(line);
-  otter_core::log::emit(String::from_utf8_lossy(line).into_owned());
-}
-
 /// Writes all of `data` to the child's stdin and closes it. A child that
 /// stopped reading (a broken pipe) is not an error.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 async fn feed(
   pipe: Option<tokio::process::ChildStdin>,
   data: Option<Vec<u8>>,
@@ -868,6 +963,12 @@ async fn feed(
 /// [`CleanupGuard`] until it is reaped, and when dropped unreaped (the
 /// future dropped mid-flight, a panic) kills the group and the child and
 /// reaps it on the runtime, releasing the guard only then.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 struct Running {
   child: Option<tokio::process::Child>,
   /// The process group id (Unix: the child leads its own group).
@@ -877,6 +978,12 @@ struct Running {
   cleanup: Option<CleanupGuard>,
 }
 
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 impl Running {
   fn new(child: tokio::process::Child, cleanup: CleanupGuard) -> Running {
     Running {
@@ -944,6 +1051,12 @@ impl Running {
   }
 }
 
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 impl Drop for Running {
   fn drop(&mut self) {
     let cleanup = self.cleanup.take();
@@ -967,6 +1080,12 @@ impl Drop for Running {
 
 /// The exit status as a number: on Unix `-signal` for a child killed by a
 /// signal, else the code; `-1` when neither is known.
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 fn status_code(status: &ExitStatus) -> i64 {
   #[cfg(unix)]
   {
@@ -980,6 +1099,12 @@ fn status_code(status: &ExitStatus) -> i64 {
 
 /// How a failed child ended, for an error message. The signal is checked
 /// first, so SIGHUP (`-1` as a status) is not mistaken for "no status".
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 fn describe_status(status: &ExitStatus) -> String {
   #[cfg(unix)]
   {
@@ -1004,6 +1129,81 @@ fn quote(stderr: &[u8]) -> String {
   }
 }
 
+fn format_reply(
+  reply: Reply,
+  ok: bool,
+  code: i64,
+  stdout: Vec<u8>,
+  stderr: Vec<u8>,
+  how: impl FnOnce() -> String,
+  fail: &dyn Fn(String) -> String,
+) -> std::result::Result<Var, String> {
+  let body = |data: Vec<u8>| {
+    if reply.bytes {
+      Var::from_bytes(Arc::from(data))
+    } else {
+      Var::from_string(Arc::from(String::from_utf8_lossy(&data)))
+    }
+  };
+  if let Some(shape) = reply.full {
+    // In the shape's (sorted) key order: ok, status, stderr, stdout.
+    return Ok(Var::from_table(Table::with_shape(
+      shape,
+      [Var::Bool(ok), Var::Int(code), body(stderr), body(stdout)],
+    )));
+  }
+  if ok {
+    return Ok(body(stdout));
+  }
+  let quoted = quote(&stderr);
+  Err(if quoted.is_empty() {
+    fail(how())
+  } else {
+    fail(format!("{}: {quoted}", how()))
+  })
+}
+
+fn finish_handled(
+  spec: &Spec,
+  output: ProcessOutput,
+  fail: &dyn Fn(String) -> String,
+) -> std::result::Result<Var, String> {
+  if spec.max_output > 0
+    && output.stdout.len().saturating_add(output.stderr.len()) > spec.max_output
+  {
+    return Err(fail(format!(
+      "output exceeded max-output limit ({} bytes)",
+      spec.max_output
+    )));
+  }
+  if spec.reply.stream {
+    emit_all_lines(&output.stdout);
+    emit_all_lines(&output.stderr);
+  }
+  let status = output.status;
+  format_reply(
+    spec.reply,
+    output.ok,
+    status,
+    output.stdout,
+    output.stderr,
+    || {
+      if status < 0 {
+        format!("was killed by signal {}", -status)
+      } else {
+        format!("exited with status {status}")
+      }
+    },
+    fail,
+  )
+}
+
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
 enum Ended<T> {
   Done(T),
   Cancelled,
@@ -1022,17 +1222,30 @@ async fn execute(
   let fail = |message: String| format!("{shard}: {program}: {message}");
   let cancelled = || fail("cancelled".into());
 
-  // The working directory touches the filesystem: resolve it on the
-  // blocking pool, racing cancellation, and never spawn once cancelled.
+  // The working directory (and any sandbox paths) touch the filesystem:
+  // resolve them on the blocking pool, racing cancellation, and never spawn
+  // once cancelled.
   if cancel.is_cancelled() {
     return Err(cancelled());
   }
   let resolving = {
     let access = spec.access.clone();
     let cwd = spec.cwd.take();
-    runtime().spawn_blocking(move || resolve_cwd(&access, cwd.as_deref()))
+    let root_sandbox = spec.root_sandbox.take();
+    let shard_sandbox = spec.shard_sandbox.take();
+    runtime().spawn_blocking(move || {
+      let dir = resolve_cwd(&access, cwd.as_deref())?;
+      // Zero-overhead fast path: when neither root nor shard requests a
+      // sandbox, skip policy resolution completely.
+      let sandbox = if root_sandbox.is_none() && shard_sandbox.is_none() {
+        None
+      } else {
+        resolve_effective_policy(root_sandbox.as_ref(), shard_sandbox.as_ref(), &access, &dir)?
+      };
+      Ok::<_, String>((dir, sandbox))
+    })
   };
-  let dir = tokio::select! {
+  let (mut dir, mut effective_sandbox) = tokio::select! {
     biased;
     _ = cancel.cancelled() => return Err(cancelled()),
     resolved = resolving => resolved
@@ -1041,6 +1254,140 @@ async fn execute(
   };
   if cancel.is_cancelled() {
     return Err(cancelled());
+  }
+
+  // Optional host execution hook (`ProcessHost` service).
+  if let Some(host) = spec.host.take() {
+    let request = ProcessRequest {
+      shard,
+      program: spec.program.clone(),
+      args: spec.args.clone(),
+      raw_tail: spec.raw_tail.clone(),
+      cwd: dir.clone(),
+      env: spec.env.clone(),
+      clear_env: spec.clear_env,
+      stdin: spec.stdin.clone(),
+      timeout: spec.timeout,
+      max_output: spec.max_output,
+      stream: spec.reply.stream,
+      sandbox: effective_sandbox.clone(),
+    };
+    let decision = tokio::select! {
+      biased;
+      _ = cancel.cancelled() => return Err(cancelled()),
+      res = host.prepare_process(&request, cancel.clone()) => res.map_err(&fail)?,
+    };
+    if cancel.is_cancelled() {
+      return Err(cancelled());
+    }
+    match decision {
+      ProcessDecision::Allow => {}
+      ProcessDecision::Rewrite {
+        program: new_program,
+        args: new_args,
+        raw_tail: new_raw_tail,
+        env: new_env,
+        cwd: new_cwd,
+        apply_builtin_sandbox,
+      } => {
+        spec.program = new_program;
+        spec.args = new_args;
+        spec.raw_tail = new_raw_tail;
+        if let Some(env) = new_env {
+          spec.env = env;
+        }
+        if let Some(cwd) = new_cwd {
+          dir = cwd;
+        }
+        if !apply_builtin_sandbox {
+          effective_sandbox = None;
+        }
+      }
+      ProcessDecision::Handled(output) => {
+        drop(cleanup);
+        return finish_handled(&spec, output, &fail);
+      }
+      ProcessDecision::Deny(reason) => {
+        return Err(fail(reason));
+      }
+    }
+  }
+
+  execute_local(spec, dir, effective_sandbox, cancel, cleanup, &program).await
+}
+
+#[cfg(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+))]
+async fn execute_local(
+  spec: Spec,
+  _dir: PathBuf,
+  _sandbox: Option<SandboxPolicy>,
+  _cancel: CancellationToken,
+  _cleanup: CleanupGuard,
+  display_program: &str,
+) -> std::result::Result<Var, String> {
+  Err(format!(
+    "{}: {display_program}: local process spawning is not supported on this platform; register a ProcessHost service",
+    spec.shard
+  ))
+}
+
+#[cfg(not(any(
+  target_os = "ios",
+  target_os = "tvos",
+  target_os = "visionos",
+  target_os = "watchos"
+)))]
+async fn execute_local(
+  mut spec: Spec,
+  dir: PathBuf,
+  effective_sandbox: Option<SandboxPolicy>,
+  cancel: CancellationToken,
+  cleanup: CleanupGuard,
+  display_program: &str,
+) -> std::result::Result<Var, String> {
+  let shard = spec.shard;
+  let fail = |message: String| format!("{shard}: {display_program}: {message}");
+  let cancelled = || fail("cancelled".into());
+
+  #[cfg(target_os = "linux")]
+  let _landlock_ruleset: Option<std::os::fd::OwnedFd> = match effective_sandbox {
+    None => None,
+    Some(policy) => {
+      let building =
+        runtime().spawn_blocking(move || crate::sandbox::linux::build_landlock_ruleset(&policy));
+      let ruleset = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        res = building => res
+          .map_err(|e| fail(format!("preparing Linux Landlock sandbox failed: {e}")))?
+          .map_err(&fail)?,
+      };
+      if cancel.is_cancelled() {
+        return Err(cancelled());
+      }
+      Some(ruleset)
+    }
+  };
+
+  #[cfg(target_os = "macos")]
+  if let Some(policy) = effective_sandbox {
+    let (wrapped_prog, wrapped_args) =
+      crate::sandbox::wrap_seatbelt(&policy, &spec.program, &spec.args).map_err(&fail)?;
+    spec.program = wrapped_prog;
+    spec.args = wrapped_args;
+    spec.raw_tail = None;
+  }
+
+  #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+  if effective_sandbox.is_some() {
+    return Err(fail(
+      "OS process sandboxing is not supported on this platform".into(),
+    ));
   }
 
   let mut cmd = tokio::process::Command::new(&spec.program);
@@ -1068,11 +1415,27 @@ async fn execute(
   #[cfg(unix)]
   cmd.process_group(0);
 
+  #[cfg(target_os = "linux")]
+  if let Some(ref ruleset) = _landlock_ruleset {
+    use std::os::fd::AsRawFd;
+    let raw_fd = ruleset.as_raw_fd();
+    // SAFETY: `apply_landlock_pre_exec` performs only async-signal-safe raw
+    // syscalls (`prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self`).
+    // `_landlock_ruleset` stays open across `cmd.spawn()` and is marked
+    // `FD_CLOEXEC`, so it closes automatically in the child on `exec`.
+    unsafe {
+      cmd.pre_exec(move || crate::sandbox::linux::apply_landlock_pre_exec(raw_fd));
+    }
+  }
+
   // `cleanup` was entered before the task was spawned and is held until the
   // child is reaped, on every path (early returns drop it).
   let mut child = cmd
     .spawn()
     .map_err(|e| fail(format!("failed to start: {e}")))?;
+  #[cfg(target_os = "linux")]
+  drop(_landlock_ruleset);
+
   let stdin = child.stdin.take();
   let stdout = child.stdout.take();
   let stderr = child.stderr.take();
@@ -1158,35 +1521,15 @@ async fn execute(
   drop(running);
 
   let code = status_code(&status);
-  let body = |data: Vec<u8>| {
-    if spec.reply.bytes {
-      Var::from_bytes(Arc::from(data))
-    } else {
-      Var::from_string(Arc::from(String::from_utf8_lossy(&data)))
-    }
-  };
-  if let Some(shape) = spec.reply.full {
-    // In the shape's (sorted) key order: ok, status, stderr, stdout.
-    return Ok(Var::from_table(Table::with_shape(
-      shape,
-      [
-        Var::Bool(status.success()),
-        Var::Int(code),
-        body(stderr),
-        body(stdout),
-      ],
-    )));
-  }
-  if status.success() {
-    return Ok(body(stdout));
-  }
-  let how = describe_status(&status);
-  let quoted = quote(&stderr);
-  Err(if quoted.is_empty() {
-    fail(how)
-  } else {
-    fail(format!("{how}: {quoted}"))
-  })
+  format_reply(
+    spec.reply,
+    status.success(),
+    code,
+    stdout,
+    stderr,
+    || describe_status(&status),
+    &fail,
+  )
 }
 
 // --- Process.Env ---
@@ -1524,4 +1867,4 @@ pub static ENV: ShardType = leaf_type::<Env>();
 pub static CWD: ShardType = leaf_type::<Cwd>();
 pub static WHICH: ShardType = async_type::<Which>();
 
-pub static CATALOG: &[&ShardType] = &[&RUN, &SHELL, &ENV, &CWD, &WHICH];
+pub static CATALOG: &[&ShardType] = &[&RUN, &SHELL, &ENV, &CWD, &WHICH, &crate::sandbox::SANDBOX];
