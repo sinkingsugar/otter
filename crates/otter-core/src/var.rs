@@ -7,11 +7,13 @@
 //! 0, `Float4` at offset 16, and the table payload after the tag.
 //! `tests/values.rs` pins these.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::object::ObjectRef;
 use crate::types::{Shape, Type};
@@ -451,10 +453,12 @@ impl StructTables {
         }),
         TableRepr::Map(entries) => {
           let shape = Shape::new(entries.iter().map(|(k, _)| k.clone()));
-          let values: Vec<Var> = entries
-            .iter()
-            .map(|(_, v)| self.convert(v).unwrap_or_else(|| v.clone()))
-            .collect();
+          let mut values = Vec::with_capacity(entries.list.len());
+          values.extend(
+            entries
+              .iter()
+              .map(|(_, v)| self.convert(v).unwrap_or_else(|| v.clone())),
+          );
           Some(Var::from_table(Table::with_shape(shape, values)))
         }
       },
@@ -521,11 +525,9 @@ impl Types {
           Type::fixed_table_of(*shape, slots)
         }
         TableRepr::Map(entries) => {
-          let entries: Vec<(Arc<str>, Type)> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), self.of(v)))
-            .collect();
-          Type::fixed_table(entries)
+          let mut types = Vec::with_capacity(entries.list.len());
+          types.extend(entries.iter().map(|(k, v)| (k.clone(), self.of(v))));
+          Type::fixed_table(types)
         }
       },
       _ => unreachable!("only sequences and tables have storage"),
@@ -567,12 +569,878 @@ pub struct Table(TableRepr);
 #[derive(Clone)]
 enum TableRepr {
   Struct { shape: Shape, slots: Arc<[Var]> },
-  Map(Arc<Vec<(Arc<str>, Var)>>),
+  Map(Arc<Entries>),
+}
+
+type Entry = (Arc<str>, Var);
+
+/// A map table's entries. A small table's `list` is sorted by key and
+/// searched. A table that grows past `INDEXED` keys gets an [`Index`]: the
+/// list stays as the keys came, a hash finds them, and their order is worked
+/// out when something asks for it. One read in key order between additions
+/// (`by_turns`) stays sorted, or is sorted again, up to `SORTED` keys.
+#[derive(Default)]
+struct Entries {
+  list: Vec<Entry>,
+  index: Option<Box<Index>>,
+  by_turns: AtomicBool,
+}
+
+/// Up to this many keys a table has no index. Measured with 4 to 64: a key is
+/// found about as fast either way, and one ordered read of a table of 20 to 48
+/// keys costs less than what the index saved while they were added. With 64 a
+/// table of 100 keys is made 5 % slower than with 16.
+const INDEXED: usize = 48;
+
+/// Moving this many entries to add one costs no more than an index and an
+/// order beside it.
+const SORTED: usize = 128;
+
+/// And in a copy made to add one, this many.
+const COPIED: usize = 1024;
+
+/// The contents of table storage nothing else holds. One load where
+/// `Arc::get_mut` takes a lock, for the weak references it allows for:
+/// table storage is private to this module, which makes none.
+#[inline(always)]
+fn sole<T: ?Sized>(storage: &mut Arc<T>) -> Option<&mut T> {
+  if Arc::strong_count(storage) != 1 {
+    return None;
+  }
+  // What the last other holder did before it let go is seen from here on.
+  std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+  // SAFETY: this is the only reference, strong or weak, and it is borrowed
+  // for as long as the contents are.
+  Some(unsafe { &mut *Arc::as_ptr(storage).cast_mut() })
+}
+
+fn sole_or_copied(entries: &mut Arc<Entries>) -> &mut Entries {
+  if sole(entries).is_none() {
+    *entries = Arc::new((**entries).clone());
+  }
+  sole(entries).expect("just copied")
+}
+
+/// Where each key of a list is: open addressing, over at most three quarters
+/// of `slots`, whose length is a power of two.
+///
+/// The hash is a fast one without a seed, so a program does the same work
+/// every time, and keys that collide can be made up on purpose. They gain
+/// little: no key may be further than `REACH` steps from where its hash
+/// points. One that would be turns the index to a hash with a secret, random
+/// seed, once and for good. Neither shows in anything but the time: whatever
+/// a program sees of a table is in key order.
+///
+/// The key order is worked out when something asks for it, for all the keys
+/// that came since. Each is sorted in once, whoever asks and however often:
+/// a key that comes just after the order was asked for goes into it at once,
+/// and a copy of the table is made after its keys were sorted in, so that no
+/// copy does it again.
+struct Index {
+  slots: Box<[Slot]>,
+  secret: Option<std::hash::RandomState>,
+  /// How many entries, from the first, came in key order; the order starts as
+  /// theirs.
+  ascending: usize,
+  /// The key order of the first entries, as it last was worked out, until
+  /// `order` takes it; empty: that of the `ascending` ones.
+  before: Mutex<Order>,
+  /// Every entry in key order.
+  order: OnceLock<Order>,
+  /// Whether something asked for `order` since a key was last added.
+  asked: AtomicBool,
+}
+
+/// Part of a key's hash, and the place of its entry, from 1; 0 is empty.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+  hash: u32,
+  entry: u32,
+}
+
+const REACH: usize = 64;
+
+/// `Err`: the key is not there, and would go in this slot; or there is none
+/// for it in reach.
+type Found = std::result::Result<usize, Option<usize>>;
+
+impl Index {
+  /// Of a sorted list.
+  fn new(list: &[Entry]) -> Index {
+    let mut index = Index {
+      slots: Box::default(),
+      secret: None,
+      ascending: list.len(),
+      before: Mutex::default(),
+      order: OnceLock::new(),
+      asked: AtomicBool::new(false),
+    };
+    index.fill(list, list.len() + 1);
+    index
+  }
+
+  /// Points at every entry anew, with room for `count`.
+  fn fill(&mut self, list: &[Entry], count: usize) {
+    let slots = (count * 4 / 3 + 1).next_power_of_two();
+    // Places are 32 bits: a table would take 200 GB before they run out.
+    assert!(u32::try_from(slots).is_ok(), "a table's keys fit u32");
+    count_work(slots);
+    loop {
+      self.slots = vec![Slot::default(); slots].into();
+      let all_in_reach = list.iter().enumerate().all(|(i, (key, _))| {
+        let hash = self.hash(key);
+        let free = self.probe(hash, |_| false).unwrap_err();
+        if let Some(free) = free {
+          self.point(free, hash, i);
+        }
+        free.is_some()
+      });
+      if all_in_reach {
+        return;
+      }
+      self.secret = Some(std::hash::RandomState::new());
+    }
+  }
+
+  fn point(&mut self, slot: usize, hash: u32, entry: usize) {
+    self.slots[slot] = Slot {
+      hash,
+      entry: entry as u32 + 1,
+    };
+  }
+
+  #[inline]
+  fn hash(&self, key: &str) -> u32 {
+    match &self.secret {
+      None => crate::hash::short(key.as_bytes()),
+      Some(secret) => std::hash::BuildHasher::hash_one(secret, key) as u32,
+    }
+  }
+
+  /// The entry with this hash that `is` the one, or the slot for it. Steps
+  /// grow by one each, which comes by every slot.
+  #[inline]
+  fn probe(&self, hash: u32, is: impl Fn(usize) -> bool) -> Found {
+    let mask = self.slots.len() - 1;
+    let mut at = hash as usize & mask;
+    let mut step = 0;
+    loop {
+      let slot = self.slots[at];
+      if slot.entry == 0 {
+        return Err(Some(at));
+      }
+      if slot.hash == hash && is(slot.entry as usize - 1) {
+        return Ok(slot.entry as usize - 1);
+      }
+      step += 1;
+      if step == REACH && self.secret.is_none() {
+        // No key was let go further than this.
+        return Err(None);
+      }
+      at = (at + step) & mask;
+    }
+  }
+
+  #[inline]
+  fn find(&self, list: &[Entry], key: &str) -> (u32, Found) {
+    let hash = self.hash(key);
+    (hash, self.probe(hash, |i| *list[i].0 == *key))
+  }
+
+  /// The place in key order `index` is at, in the list.
+  #[inline]
+  fn ordered(&self, list: &[Entry], index: usize) -> usize {
+    match self.order(list) {
+      None => index,
+      Some(order) => order.nth(index).map_or(usize::MAX, |i| i as usize),
+    }
+  }
+
+  /// The places of the entries in key order; `None` when that is the list's.
+  #[inline]
+  fn order(&self, list: &[Entry]) -> Option<&Order> {
+    let order = self.sorted_in(list)?;
+    if !self.asked.load(Relaxed) {
+      self.asked.store(true, Relaxed);
+    }
+    Some(order)
+  }
+
+  fn copied(&self, list: &[Entry]) -> Index {
+    let order = self.sorted_in(list).map(|order| Order {
+      copied: true,
+      ..order.clone()
+    });
+    Index {
+      slots: self.slots.clone(),
+      secret: self.secret.clone(),
+      ascending: self.ascending,
+      before: Mutex::default(),
+      order: order.map_or_else(OnceLock::new, OnceLock::from),
+      asked: AtomicBool::new(false),
+    }
+  }
+
+  /// `order`, for what is not a program's asking.
+  #[inline]
+  fn sorted_in(&self, list: &[Entry]) -> Option<&Order> {
+    if self.ascending == list.len() {
+      return None;
+    }
+    Some(self.order.get_or_init(|| self.sort_in(list)))
+  }
+
+  #[cold]
+  fn sort_in(&self, list: &[Entry]) -> Order {
+    // Were it lost to a panic, all of it would be sorted again.
+    let mut before = self.before.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut order = std::mem::take(&mut *before);
+    if order.root.len() == 0 {
+      count_work(self.ascending);
+      order = Order::piece((0..self.ascending as u32).collect());
+    }
+    let from = order.root.len();
+    if (list.len() - from).saturating_mul(MERGED) >= from {
+      return order.merged(list, from);
+    }
+    for i in from..list.len() {
+      order.add(list, i);
+    }
+    order
+  }
+
+  /// A key was put at the end of the list.
+  fn added(&mut self, list: &[Entry]) {
+    let last = list.len() - 1;
+    if self.ascending == last && list[last - 1].0 < list[last].0 {
+      self.ascending += 1;
+    } else if let Some(order) = self.order.get_mut() {
+      if std::mem::take(self.asked.get_mut()) {
+        order.add(list, last);
+      } else if let Some(order) = self.order.take() {
+        *self
+          .before
+          .get_mut()
+          .unwrap_or_else(PoisonError::into_inner) = order;
+      }
+    }
+  }
+}
+
+/// The places of a table's entries in key order: in one piece when they were
+/// sorted together, and a tree that counts what is below each child once keys
+/// are added one by one. So adding a key and finding the entry at a place take
+/// steps for the logarithm of the size, and reading a table that was filled
+/// first takes none.
+///
+/// Most keys of one table start alike. The tree keeps the eight bytes of each
+/// key after `alike`, which all of them start with, so most comparisons read
+/// no key.
+#[derive(Clone, Default)]
+struct Order {
+  root: Node,
+  alike: usize,
+  /// How often `alike` got shorter since the tree was made.
+  shortened: u8,
+  /// In a copy nothing was added to yet: one key may go into a long piece as
+  /// it is, which costs less than the copy did.
+  copied: bool,
+}
+
+#[derive(Clone)]
+enum Node {
+  /// In one piece, `heads` is empty.
+  Leaf {
+    heads: Vec<u64>,
+    places: Vec<u32>,
+  },
+  Inner(Box<Inner>),
+}
+
+/// At most `CHILDREN` children, none empty; of each its size, the place and
+/// the head of the least key it had when it was made (lesser ones only come to
+/// the first child), and itself.
+#[derive(Clone)]
+struct Inner {
+  counts: Vec<u32>,
+  heads: Vec<u64>,
+  firsts: Vec<u32>,
+  children: Vec<Node>,
+}
+
+/// The longest leaf of a tree. Short where a test cannot have many keys.
+const LEAF: usize = if cfg!(miri) { 8 } else { 256 };
+const CHILDREN: usize = if cfg!(miri) { 4 } else { 32 };
+
+/// Keys that came since are merged with the ones before when they are at least
+/// one to this many of those, and added one by one when they are fewer. So
+/// what is merged is at most this many times what was added.
+const MERGED: usize = 32;
+
+/// A key to find the place of: `head` is of what comes after `alike`.
+struct Wanted<'a> {
+  list: &'a [Entry],
+  key: &'a str,
+  head: u64,
+}
+
+impl Wanted<'_> {
+  /// How many of the keys, in order, are less.
+  #[inline]
+  fn after(&self, heads: &[u64], places: &[u32]) -> usize {
+    count_work(heads.len().ilog2() as usize + 1);
+    let from = heads.partition_point(|head| *head < self.head);
+    if heads.get(from) != Some(&self.head) {
+      return from;
+    }
+    let same = heads[from..].partition_point(|head| *head == self.head);
+    let less = |i: &u32| *self.list[*i as usize].0 < *self.key;
+    from + places[from..from + same].partition_point(less)
+  }
+}
+
+/// How many bytes two texts start with that are the same.
+#[inline]
+fn alike(a: &str, b: &str) -> usize {
+  let (a, b) = (a.as_bytes(), b.as_bytes());
+  let eights = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0);
+  let same = 8 * eights.take_while(|(a, b)| a == b).count();
+  let rest = a[same..].iter().zip(&b[same..]);
+  same + rest.take_while(|(a, b)| a == b).count()
+}
+
+/// In a list at least this long the ends are looked at first.
+const ENDS: usize = 16;
+
+/// [`search`] for a key to be added: it often goes at one of the ends, and
+/// what it starts with as both ends do, all between them do too.
+fn search_to_add(list: &[Entry], key: &str) -> std::result::Result<usize, usize> {
+  let ([(first, _), .., (last, _)], ENDS..) = (list, list.len()) else {
+    return search(list, key);
+  };
+  if **last < *key {
+    return Err(list.len());
+  }
+  if *key < **first {
+    return Err(0);
+  }
+  let alike = alike(first, key).min(alike(last, key));
+  let wanted = head(&key.as_bytes()[alike..]);
+  halving(list, |(there, _)| {
+    let ordering = head(&there.as_bytes()[alike..]).cmp(&wanted);
+    ordering.then_with(|| (**there).cmp(key))
+  })
+}
+
+impl Default for Node {
+  fn default() -> Node {
+    Node::piece(Vec::new())
+  }
+}
+
+impl Node {
+  fn piece(places: Vec<u32>) -> Node {
+    let heads = Vec::new();
+    Node::Leaf { heads, places }
+  }
+
+  fn len(&self) -> usize {
+    match self {
+      Node::Leaf { places, .. } => places.len(),
+      Node::Inner(inner) => inner.counts.iter().map(|n| *n as usize).sum(),
+    }
+  }
+
+  /// The head and the place of the key it is found by.
+  fn first(&self) -> (u64, u32) {
+    match self {
+      Node::Leaf { heads, places } => (heads[0], places[0]),
+      Node::Inner(inner) => (inner.heads[0], inner.firsts[0]),
+    }
+  }
+
+  /// Of nodes in key order, none empty.
+  fn above(children: Vec<Node>) -> Node {
+    let (heads, firsts) = children.iter().map(Node::first).unzip();
+    Node::Inner(Box::new(Inner {
+      counts: children.iter().map(|c| c.len() as u32).collect(),
+      heads,
+      firsts,
+      children,
+    }))
+  }
+
+  /// Puts entry `place` where it goes; the right half of the node when it had
+  /// to be split.
+  fn insert(&mut self, place: u32, wanted: &Wanted<'_>) -> Option<Node> {
+    let inner = match self {
+      Node::Leaf { heads, places } => {
+        let at = wanted.after(heads, places);
+        if places.len() < LEAF {
+          heads.insert(at, wanted.head);
+          places.insert(at, place);
+          return None;
+        }
+        // Keys that come in order leave full leaves behind.
+        let half = if at == LEAF { LEAF } else { LEAF / 2 };
+        let mut right = (Vec::with_capacity(LEAF), Vec::with_capacity(LEAF));
+        right.0.extend(heads.drain(half..));
+        right.1.extend(places.drain(half..));
+        if at > half || half == LEAF {
+          right.0.insert(at - half, wanted.head);
+          right.1.insert(at - half, place);
+        } else {
+          heads.insert(at, wanted.head);
+          places.insert(at, place);
+        }
+        let (heads, places) = right;
+        return Some(Node::Leaf { heads, places });
+      }
+      Node::Inner(inner) => inner,
+    };
+    // One less than all of them goes to the first child too.
+    let child = (wanted.after(&inner.heads, &inner.firsts)).saturating_sub(1);
+    inner.counts[child] += 1;
+    let right = inner.children[child].insert(place, wanted)?;
+    let (count, (head, first)) = (right.len() as u32, right.first());
+    inner.counts[child] -= count;
+    inner.counts.insert(child + 1, count);
+    inner.heads.insert(child + 1, head);
+    inner.firsts.insert(child + 1, first);
+    inner.children.insert(child + 1, right);
+    if inner.children.len() <= CHILDREN {
+      return None;
+    }
+    let half = CHILDREN / 2;
+    Some(Node::Inner(Box::new(Inner {
+      counts: inner.counts.split_off(half),
+      heads: inner.heads.split_off(half),
+      firsts: inner.firsts.split_off(half),
+      children: inner.children.split_off(half),
+    })))
+  }
+
+  /// Reads every head again.
+  fn reread(&mut self, head: &impl Fn(&u32) -> u64) {
+    match self {
+      Node::Leaf { heads, places } => *heads = places.iter().map(head).collect(),
+      Node::Inner(inner) => {
+        inner.children.iter_mut().for_each(|c| c.reread(head));
+        inner.heads = inner.firsts.iter().map(head).collect();
+      }
+    }
+  }
+}
+
+impl Order {
+  fn piece(places: Vec<u32>) -> Order {
+    Order {
+      root: Node::piece(places),
+      ..Order::default()
+    }
+  }
+
+  /// The leaf that holds entry `index` in key order, and where in it; past the
+  /// end, some leaf and a place past its end.
+  #[inline]
+  fn leaf_of(&self, mut index: usize) -> (&[u32], usize) {
+    let mut node = &self.root;
+    loop {
+      let inner = match node {
+        Node::Leaf { places, .. } => return (places, index),
+        Node::Inner(inner) => inner,
+      };
+      let mut child = 0;
+      while index >= inner.counts[child] as usize && child + 1 < inner.counts.len() {
+        index -= inner.counts[child] as usize;
+        child += 1;
+      }
+      node = &inner.children[child];
+    }
+  }
+
+  #[inline]
+  fn nth(&self, index: usize) -> Option<u32> {
+    let (leaf, at) = self.leaf_of(index);
+    leaf.get(at).copied()
+  }
+
+  /// Sorts in entry `i` of the list, which is not in yet.
+  fn add(&mut self, list: &[Entry], i: usize) {
+    let key = &*list[i].0;
+    if let Node::Leaf { heads, places } = &mut self.root
+      && heads.is_empty()
+      && std::mem::take(&mut self.copied)
+    {
+      count_work(places.len());
+      let at = places.partition_point(|i| *list[*i as usize].0 < *key);
+      return places.insert(at, i as u32);
+    }
+    let after = |i: &u32, alike: usize| head(&list[*i as usize].0.as_bytes()[alike..]);
+    if let Node::Leaf { heads, places } = &self.root
+      && let ([], [first, .., last]) = (&**heads, &**places)
+    {
+      // In one piece, and no longer: a tree with room in each node.
+      count_work(places.len());
+      self.alike = alike(&list[*first as usize].0, &list[*last as usize].0);
+      self.shortened = 0;
+      let leaf = |part: &[u32]| Node::Leaf {
+        heads: part.iter().map(|i| after(i, self.alike)).collect(),
+        places: part.to_vec(),
+      };
+      let mut level: Vec<Node> = places.chunks(LEAF / 4 * 3).map(leaf).collect();
+      while level.len() > 1 {
+        let mut nodes = level.into_iter();
+        level = Vec::new();
+        while nodes.len() > 0 {
+          level.push(Node::above(nodes.by_ref().take(CHILDREN / 4 * 3).collect()));
+        }
+      }
+      self.root = level.pop().expect("more than one entry");
+    }
+    if key.as_bytes().get(..self.alike) != Some(&list[0].0.as_bytes()[..self.alike]) {
+      // A few times to what is alike still, then to nothing: keys made for it
+      // could have every one of them read again and again.
+      self.shortened += 1;
+      let left = if self.shortened < 4 {
+        alike(key, &list[0].0)
+      } else {
+        0
+      };
+      count_work(i);
+      self.alike = left;
+      self.root.reread(&|i| after(i, left));
+    }
+    let wanted = Wanted {
+      list,
+      key,
+      head: head(&key.as_bytes()[self.alike..]),
+    };
+    if let Some(right) = self.root.insert(i as u32, &wanted) {
+      let left = std::mem::take(&mut self.root);
+      self.root = Node::above(vec![left, right]);
+    }
+  }
+
+  /// With the entries from `from` on sorted in, all together.
+  fn merged(self, list: &[Entry], from: usize) -> Order {
+    let added = list.len() - from;
+    count_work(list.len() + added * (added.ilog2() as usize + 1));
+    let before = match self.root {
+      Node::Leaf { places, .. } => places,
+      Node::Inner(_) => {
+        let mut places = Vec::with_capacity(from);
+        while places.len() < from {
+          places.extend_from_slice(self.leaf_of(places.len()).0);
+        }
+        places
+      }
+    };
+    let added = sort_added(list, from);
+    // Each run of the ones before, then the one added that goes after it.
+    let mut order = Vec::with_capacity(list.len());
+    let mut from = 0;
+    for i in added {
+      let key = &*list[i as usize].0;
+      let to = from + before[from..].partition_point(|j| *list[*j as usize].0 < *key);
+      order.extend_from_slice(&before[from..to]);
+      order.push(i);
+      from = to;
+    }
+    order.extend_from_slice(&before[from..]);
+    Order::piece(order)
+  }
+}
+
+#[cfg(test)]
+thread_local! {
+  /// Entries hashed, compared, merged or sorted to keep tables in order.
+  static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// For the test that says how much work an added key can cause.
+#[inline(always)]
+fn count_work(_entries: usize) {
+  #[cfg(test)]
+  WORK.set(WORK.get() + _entries);
+}
+
+/// The places of the entries from `from` on, by key. Most keys of one table
+/// start alike, so they are told apart by the eight bytes after what all of
+/// them start with, side by side, and only then by the keys themselves.
+fn sort_added(list: &[Entry], from: usize) -> Vec<u32> {
+  let added = &list[from..];
+  let Some(((first, _), others)) = added.split_first() else {
+    return Vec::new();
+  };
+  let first = first.as_bytes();
+  let alike = others.iter().fold(first.len(), |alike, (key, _)| {
+    let pairs = first[..alike].iter().zip(key.as_bytes());
+    pairs.take_while(|(a, b)| a == b).count()
+  });
+  let mut keys: Vec<(u64, u32)> = Vec::with_capacity(added.len());
+  for (i, (key, _)) in added.iter().enumerate() {
+    keys.push((head(&key.as_bytes()[alike..]), (from + i) as u32));
+  }
+  let key = |i: u32| &list[i as usize].0;
+  keys.sort_unstable_by(|(x, i), (y, j)| x.cmp(y).then_with(|| key(*i).cmp(key(*j))));
+  keys.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Every entry in key order.
+struct EntriesIter<'a> {
+  list: &'a [Entry],
+  order: Option<&'a Order>,
+  left: std::ops::Range<usize>,
+  /// What is left of the leaves of `order` the two ends are in.
+  front: std::slice::Iter<'a, u32>,
+  back: std::slice::Iter<'a, u32>,
+}
+
+impl<'a> Iterator for EntriesIter<'a> {
+  type Item = &'a Entry;
+
+  #[inline]
+  fn next(&mut self) -> Option<&'a Entry> {
+    let i = self.left.next()?;
+    let Some(order) = self.order else {
+      return Some(&self.list[i]);
+    };
+    if self.front.len() == 0 {
+      let (leaf, at) = order.leaf_of(i);
+      self.front = leaf[at..].iter();
+    }
+    self.front.next().map(|i| &self.list[*i as usize])
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.left.size_hint()
+  }
+}
+
+impl DoubleEndedIterator for EntriesIter<'_> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    let i = self.left.next_back()?;
+    let Some(order) = self.order else {
+      return Some(&self.list[i]);
+    };
+    if self.back.len() == 0 {
+      let (leaf, at) = order.leaf_of(i);
+      self.back = leaf[..=at].iter();
+    }
+    self.back.next_back().map(|i| &self.list[*i as usize])
+  }
+}
+
+impl Clone for Entries {
+  fn clone(&self) -> Entries {
+    match &self.index {
+      Some(index) if self.list.len() > SORTED => Entries {
+        list: self.list.clone(),
+        index: Some(Box::new(index.copied(&self.list))),
+        by_turns: AtomicBool::new(false),
+      },
+      _ => self.copied_in_order(0),
+    }
+  }
+}
+
+impl Entries {
+  /// A copy that is sorted, with room for as many more.
+  fn copied_in_order(&self, room: usize) -> Entries {
+    let mut list = Vec::with_capacity(self.list.len() + room);
+    match self.index.as_ref().and_then(|i| i.sorted_in(&self.list)) {
+      None => list.extend_from_slice(&self.list),
+      Some(order) => {
+        while list.len() < self.list.len() {
+          let leaf = order.leaf_of(list.len()).0;
+          list.extend(leaf.iter().map(|i| self.list[*i as usize].clone()));
+        }
+      }
+    }
+    Entries {
+      list,
+      index: None,
+      by_turns: AtomicBool::new(true),
+    }
+  }
+
+  /// A copy with `key` set. For one more key, copying an index and what goes
+  /// with it costs more than moving entries, up to some size.
+  #[inline(never)]
+  fn copied_with(&self, key: &Arc<str>, value: Var) -> Entries {
+    if self.find(key).is_some() {
+      let mut copy = self.clone();
+      copy.insert(key, value);
+      return copy;
+    }
+    let mut copy = if self.index.is_none() || self.list.len() <= COPIED {
+      self.copied_in_order(1)
+    } else {
+      let mut list = Vec::with_capacity(self.list.len() + 1);
+      list.extend_from_slice(&self.list);
+      Entries {
+        list,
+        index: self.index.as_ref().map(|i| Box::new(i.copied(&self.list))),
+        by_turns: AtomicBool::new(false),
+      }
+    };
+    if copy.index.is_some() {
+      copy.insert(key, value);
+    } else if let Err(i) = search_to_add(&copy.list, key) {
+      copy.list.insert(i, (key.clone(), value));
+    }
+    copy
+  }
+
+  fn sorted(list: Vec<Entry>) -> Entries {
+    Entries {
+      list,
+      index: None,
+      by_turns: AtomicBool::new(false),
+    }
+  }
+
+  /// A sorted table is read in key order: one that would get an index with
+  /// the next key is taken to be read so between additions.
+  #[inline]
+  fn read_in_order(&self) {
+    if self.list.len() == INDEXED {
+      self.by_turns.store(true, Relaxed);
+    }
+  }
+
+  fn iter(&self) -> EntriesIter<'_> {
+    self.read_in_order();
+    self.in_order(self.index.as_ref().and_then(|i| i.order(&self.list)))
+  }
+
+  fn in_order<'a>(&'a self, order: Option<&'a Order>) -> EntriesIter<'a> {
+    EntriesIter {
+      order,
+      left: 0..self.list.len(),
+      list: &self.list,
+      front: [].iter(),
+      back: [].iter(),
+    }
+  }
+
+  #[inline]
+  fn find(&self, key: &str) -> Option<&Var> {
+    let at = match &self.index {
+      None => search(&self.list, key).ok()?,
+      Some(index) => index.find(&self.list, key).1.ok()?,
+    };
+    Some(&self.list[at].1)
+  }
+
+  /// The place in the list of entry `index` in key order.
+  #[inline]
+  fn place(&self, index: usize) -> usize {
+    match &self.index {
+      None => index,
+      Some(i) => i.ordered(&self.list, index),
+    }
+  }
+
+  #[inline]
+  fn nth(&self, index: usize) -> Option<&Entry> {
+    match self.index {
+      None => {
+        self.read_in_order();
+        self.list.get(index)
+      }
+      Some(_) => self.nth_indexed(index),
+    }
+  }
+
+  /// Out of the loop that reads entries of records.
+  #[inline(never)]
+  fn nth_indexed(&self, index: usize) -> Option<&Entry> {
+    self.list.get(self.place(index))
+  }
+
+  fn insert(&mut self, key: &Arc<str>, value: Var) {
+    if let Some(index) = &mut self.index {
+      let (hash, found) = index.find(&self.list, key);
+      let slot = match found {
+        Ok(i) => return self.list[i].1 = value,
+        Err(slot) => slot,
+      };
+      if self.list.len() >= SORTED || !*index.asked.get_mut() {
+        return self.push(key, value, hash, slot);
+      }
+      self.sort();
+      self.by_turns = AtomicBool::new(true);
+    }
+    let count = self.list.len();
+    match search_to_add(&self.list, key) {
+      Ok(i) => self.list[i].1 = value,
+      // At the end it moves none.
+      Err(i) if count < INDEXED || count < SORTED && (*self.by_turns.get_mut() || i == count) => {
+        self.list.insert(i, (key.clone(), value));
+      }
+      Err(_) => {
+        let index = self.index.insert(Box::new(Index::new(&self.list)));
+        let (hash, found) = index.find(&self.list, key);
+        self.push(key, value, hash, found.err().flatten());
+      }
+    }
+  }
+
+  /// Adds a key the index does not have, whose hash and slot these are.
+  fn push(&mut self, key: &Arc<str>, value: Var, hash: u32, slot: Option<usize>) {
+    self.list.push((key.clone(), value));
+    let Some(index) = &mut self.index else {
+      unreachable!("a table with an index")
+    };
+    index.added(&self.list);
+    let count = self.list.len();
+    match slot {
+      Some(slot) if count * 4 <= index.slots.len() * 3 => index.point(slot, hash, count - 1),
+      // Full, or a key out of reach.
+      _ => index.fill(&self.list, count + 1),
+    }
+  }
+
+  /// Puts the list itself in key order, without an index.
+  fn sort(&mut self) {
+    let Some(index) = self.index.take() else {
+      return;
+    };
+    let Some(order) = index.sorted_in(&self.list) else {
+      return;
+    };
+    count_work(self.list.len());
+    // Where each entry goes.
+    let mut to = vec![0; self.list.len()];
+    let mut place = 0;
+    while place < to.len() {
+      for i in order.leaf_of(place).0 {
+        to[*i as usize] = place;
+        place += 1;
+      }
+    }
+    for i in 0..to.len() {
+      while to[i] != i {
+        let there = to[i];
+        self.list.swap(i, there);
+        to.swap(i, there);
+      }
+    }
+  }
+
+  /// The entries, sorted.
+  fn into_sorted(mut self) -> Vec<Entry> {
+    self.sort();
+    self.list
+  }
 }
 
 impl Default for Table {
   fn default() -> Table {
-    Table::of(TableRepr::Map(Arc::new(Vec::new())))
+    Table::of(TableRepr::Map(Arc::default()))
   }
 }
 
@@ -688,9 +1556,7 @@ impl Table {
   /// the entries, sharing their keys and values.
   pub fn into_builder(self) -> TableBuilder {
     TableBuilder(match self.0 {
-      TableRepr::Map(entries) => {
-        Arc::try_unwrap(entries).unwrap_or_else(|shared| (*shared).clone())
-      }
+      TableRepr::Map(entries) => Arc::unwrap_or_clone(entries).into_sorted(),
       TableRepr::Struct { shape, slots } => shape
         .keys()
         .iter()
@@ -703,7 +1569,7 @@ impl Table {
   pub fn len(&self) -> usize {
     match &self.0 {
       TableRepr::Struct { slots, .. } => slots.len(),
-      TableRepr::Map(entries) => entries.len(),
+      TableRepr::Map(entries) => entries.list.len(),
     }
   }
 
@@ -721,10 +1587,7 @@ impl Table {
         Some(i) => Some(&slots[i]),
         None => None,
       },
-      TableRepr::Map(entries) => match search(entries, key) {
-        Ok(i) => Some(&entries[i].1),
-        Err(_) => None,
-      },
+      TableRepr::Map(entries) => entries.find(key),
     }
   }
 
@@ -736,7 +1599,7 @@ impl Table {
   pub fn slot(&self, index: usize) -> Option<&Var> {
     match &self.0 {
       TableRepr::Struct { slots, .. } => slots.get(index),
-      TableRepr::Map(entries) => match entries.get(index) {
+      TableRepr::Map(entries) => match entries.nth(index) {
         Some((_, v)) => Some(v),
         None => None,
       },
@@ -747,7 +1610,7 @@ impl Table {
   pub fn key_at(&self, index: usize) -> Option<&Arc<str>> {
     match &self.0 {
       TableRepr::Struct { shape, .. } => shape.keys().get(index),
-      TableRepr::Map(entries) => entries.get(index).map(|(k, _)| k),
+      TableRepr::Map(entries) => entries.nth(index).map(|(k, _)| k),
     }
   }
 
@@ -787,13 +1650,78 @@ impl Table {
   /// for a constructor to overwrite in place (docs/values-and-types.md §7).
   pub(crate) fn unique_slots(&mut self, shape: Shape) -> Option<&mut [Var]> {
     match &mut self.0 {
-      TableRepr::Struct { shape: s, slots } if *s == shape => Arc::get_mut(slots),
+      TableRepr::Struct { shape: s, slots } if *s == shape => sole(slots),
       _ => None,
     }
   }
 
-  fn from_sorted(entries: Vec<(Arc<str>, Var)>) -> Table {
-    Table::of(TableRepr::Map(Arc::new(entries)))
+  fn from_sorted(entries: Vec<Entry>) -> Table {
+    Table::of(TableRepr::Map(Arc::new(Entries::sorted(entries))))
+  }
+
+  /// Whether another table holds the same storage: changing this one copies
+  /// it first.
+  pub(crate) fn is_shared(&self) -> bool {
+    self.storage().1
+  }
+
+  /// `slot`, of a struct table only: no call, for the VM's loop.
+  #[inline(always)]
+  pub(crate) fn struct_slot(&self, index: usize) -> Option<&Var> {
+    match &self.0 {
+      TableRepr::Struct { slots, .. } => slots.get(index),
+      TableRepr::Map(_) => None,
+    }
+  }
+
+  /// The slot at `index` of a struct table nothing else shares.
+  #[inline(always)]
+  pub(crate) fn sole_slot(&mut self, index: usize) -> Option<&mut Var> {
+    match &mut self.0 {
+      TableRepr::Struct { slots, .. } => sole(slots)?.get_mut(index),
+      TableRepr::Map(_) => None,
+    }
+  }
+
+  /// The value at `index` in key order, to change; the storage is copied
+  /// first when it is shared.
+  #[inline]
+  pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut Var> {
+    match &mut self.0 {
+      TableRepr::Struct { slots, .. } => {
+        if sole(slots).is_none() {
+          *slots = slots.iter().cloned().collect();
+        }
+        sole(slots).expect("just copied").get_mut(index)
+      }
+      TableRepr::Map(entries) => {
+        // A copy may keep its entries in other places.
+        let entries = sole_or_copied(entries);
+        let at = entries.place(index);
+        Some(&mut entries.list.get_mut(at)?.1)
+      }
+    }
+  }
+
+  /// Sets the value at `key`, adding the key if the table has none; the
+  /// storage is copied first when it is shared. A struct table that gets a
+  /// new key becomes a map.
+  pub(crate) fn set(&mut self, key: &Arc<str>, value: Var) {
+    if let TableRepr::Struct { shape, slots } = &self.0 {
+      if let Some(i) = shape.index_of(key) {
+        *self.slot_mut(i).expect("a slot per key") = value;
+        return;
+      }
+      let first = shape.keys().iter().cloned().zip(slots.iter().cloned());
+      self.0 = TableRepr::Map(Arc::new(Entries::sorted(first.collect())));
+    }
+    let TableRepr::Map(entries) = &mut self.0 else {
+      unreachable!("just made one")
+    };
+    match sole(entries) {
+      Some(entries) => entries.insert(key, value),
+      None => *entries = Arc::new(entries.copied_with(key, value)),
+    }
   }
 }
 
@@ -802,7 +1730,7 @@ pub struct Iter<'a>(IterRepr<'a>);
 
 enum IterRepr<'a> {
   Struct(std::iter::Zip<std::slice::Iter<'a, Arc<str>>, std::slice::Iter<'a, Var>>),
-  Map(std::slice::Iter<'a, (Arc<str>, Var)>),
+  Map(EntriesIter<'a>),
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -931,19 +1859,63 @@ impl Keyed for Arc<str> {
 
 /// Binary search of `items`, sorted by key, for `key`: `Ok` with its index,
 /// or `Err` with where it would go (as `slice::binary_search`). Written out
-/// so the runtime's key lookups take no closure.
+/// so the runtime's key lookups take no closure, and most comparisons no
+/// call: two keys mostly differ in their first eight bytes.
 #[inline]
 pub(crate) fn search<K: Keyed>(items: &[K], key: &str) -> std::result::Result<usize, usize> {
+  let wanted = head(key.as_bytes());
+  if key.len() > 8
+    && let Some(first) = items.first()
+    && head(first.key().as_bytes()) == wanted
+  {
+    // Where one longer key starts as this one does, most do.
+    return halving(items, |there| there.key().cmp(key));
+  }
+  halving(items, |there| {
+    let there = there.key();
+    match head(there.as_bytes()).cmp(&wanted) {
+      Ordering::Equal if there.len().max(key.len()) <= 8 => there.len().cmp(&key.len()),
+      Ordering::Equal => there.cmp(key),
+      different => different,
+    }
+  })
+}
+
+/// `binary_search_by` that stops when it comes upon the one: the standard one
+/// goes on to the end, without a branch, and a comparison of keys is dearer
+/// than a branch.
+#[inline(always)]
+fn halving<T>(items: &[T], of: impl Fn(&T) -> Ordering) -> std::result::Result<usize, usize> {
   let (mut low, mut high) = (0, items.len());
   while low < high {
     let mid = low + (high - low) / 2;
-    match items[mid].key().cmp(key) {
-      std::cmp::Ordering::Less => low = mid + 1,
-      std::cmp::Ordering::Greater => high = mid,
-      std::cmp::Ordering::Equal => return Ok(mid),
+    match of(&items[mid]) {
+      Ordering::Less => low = mid + 1,
+      Ordering::Greater => high = mid,
+      Ordering::Equal => return Ok(mid),
     }
   }
   Err(low)
+}
+
+/// The first eight bytes as a number that orders as they do; zeros after a
+/// shorter text, so two may be alike and the texts not.
+#[inline]
+fn head(text: &[u8]) -> u64 {
+  // The first and the last bytes of a short one, each where it goes: where
+  // they overlap they agree.
+  let end = 8 * (8 - text.len().min(8)) as u32;
+  if let Some(first) = text.first_chunk() {
+    u64::from_be_bytes(*first)
+  } else if let (Some(first), Some(last)) = (text.first_chunk(), text.last_chunk()) {
+    let (first, last) = (u32::from_be_bytes(*first), u32::from_be_bytes(*last));
+    u64::from(first) << 32 | u64::from(last) << end
+  } else if let (Some(first), Some(last)) = (text.first_chunk(), text.last_chunk()) {
+    let (first, last) = (u16::from_be_bytes(*first), u16::from_be_bytes(*last));
+    u64::from(first) << 48 | u64::from(last) << end
+  } else {
+    text.first().map_or(0, |b| u64::from(*b) << 56)
+  }
 }
 
 impl<'a> IntoIterator for &'a Table {
@@ -1058,6 +2030,130 @@ impl Var {
   }
 }
 
+/// A text of its own written by `write`, in one allocation of the right
+/// size.
+pub(crate) fn build_text<E>(
+  write: impl FnOnce(&mut String) -> std::result::Result<(), E>,
+) -> std::result::Result<Var, E> {
+  write_then(write, Var::string)
+}
+
+/// `done` with a text put together by `write`, in a buffer the thread keeps.
+#[inline]
+pub(crate) fn write_then<T, E>(
+  write: impl FnOnce(&mut String) -> std::result::Result<(), E>,
+  done: impl FnOnce(&str) -> T,
+) -> std::result::Result<T, E> {
+  thread_local! {
+    static BUFFER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+  }
+  /// A larger one is not kept.
+  const KEPT: usize = if crate::SMALL { 256 } else { 1 << 14 };
+  // Taken, so that a `write` that builds another text has its own.
+  let mut buffer = BUFFER.take();
+  buffer.clear();
+  let written = write(&mut buffer);
+  let result = written.map(|()| done(&buffer));
+  if buffer.capacity() <= KEPT {
+    BUFFER.set(buffer);
+  }
+  result
+}
+
+/// `*slot = text`, into the storage of the text `slot` holds when nothing
+/// else holds that and it is as long: a text made again and again in one
+/// place needs no storage of its own each time.
+pub(crate) fn assign_text(slot: &mut Var, text: &str) {
+  if let Var::String(old) = slot
+    && old.len() == text.len()
+    && let Some(old) = Arc::get_mut(old)
+  {
+    // SAFETY: a whole text over all of a text of its length leaves a text.
+    unsafe { old.as_bytes_mut() }.copy_from_slice(text.as_bytes());
+    return;
+  }
+  assign(slot, Var::string(text));
+}
+
+/// Two texts as one, or two byte strings, copied once: put together first
+/// and then moved into shared storage, a text that grows piece by piece
+/// took a fifth longer.
+pub(crate) fn concat_bytes(first: &[u8], second: &[u8]) -> Arc<[u8]> {
+  let mut both = Arc::<[u8]>::new_uninit_slice(first.len() + second.len());
+  let to = Arc::get_mut(&mut both).expect("just allocated");
+  let (a, b) = to.split_at_mut(first.len());
+  a.write_copy_of_slice(first);
+  b.write_copy_of_slice(second);
+  // SAFETY: the two halves are all of it, and each was written whole.
+  unsafe { both.assume_init() }
+}
+
+pub(crate) fn concat_text(first: &str, second: &str) -> Arc<str> {
+  let both = concat_bytes(first.as_bytes(), second.as_bytes());
+  // SAFETY: two texts in a row are one; `str` is laid out as its bytes, which
+  // is how the standard library converts these too.
+  unsafe { Arc::from_raw(Arc::into_raw(both) as *const str) }
+}
+
+/// An Int's decimal text, without an allocation.
+pub(crate) struct Decimal {
+  digits: [u8; 20],
+  start: u8,
+}
+
+impl Decimal {
+  #[inline]
+  pub(crate) fn new(n: i64) -> Decimal {
+    let mut out = Decimal {
+      digits: [0; 20],
+      start: 20,
+    };
+    // Two digits a division (from Gemini's entry, dc86d09).
+    let mut rest = n.unsigned_abs();
+    while rest >= 100 {
+      out.pair((rest % 100) as usize);
+      rest /= 100;
+    }
+    if rest >= 10 {
+      out.pair(rest as usize);
+    } else {
+      out.push(b'0' + rest as u8);
+    }
+    if n < 0 {
+      out.push(b'-');
+    }
+    out
+  }
+
+  #[inline(always)]
+  fn push(&mut self, digit: u8) {
+    self.start -= 1;
+    self.digits[self.start as usize] = digit;
+  }
+
+  #[inline(always)]
+  fn pair(&mut self, n: usize) {
+    const PAIRS: [[u8; 2]; 100] = {
+      let mut pairs = [[0; 2]; 100];
+      let mut n = 0;
+      while n < 100 {
+        pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+        n += 1;
+      }
+      pairs
+    };
+    self.start -= 2;
+    let at = self.start as usize;
+    self.digits[at..at + 2].copy_from_slice(&PAIRS[n]);
+  }
+
+  pub(crate) fn as_str(&self) -> &str {
+    // SAFETY: only ASCII digits and a sign are written from `start` on.
+    // Checking it made conversions and texts a tenth slower.
+    unsafe { std::str::from_utf8_unchecked(&self.digits[self.start as usize..]) }
+  }
+}
+
 /// A float as human text: the shortest form that reads back as the same
 /// value (`3.14159265358`, `6416.2715`, `0.1`), whole numbers without `.0`
 /// (`3`, `-0`), exponent form only when very large or small (`1e20`).
@@ -1065,7 +2161,12 @@ impl Var {
 /// value, a listed deviation.
 fn float_text(f: f64, out: &mut String) {
   use std::fmt::Write;
-  let _ = if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
+  // Whole, and not `-0`: the digits of the Int it is.
+  if f.fract() == 0.0 && f.abs() < 1e16 && f != 0.0 {
+    out.push_str(Decimal::new(f as i64).as_str());
+    return;
+  }
+  let _ = if f == 0.0 {
     write!(out, "{f:.0}")
   } else if f != 0.0 && (f.abs() >= 1e16 || f.abs() < 1e-5) {
     write!(out, "{f:e}")
@@ -1074,11 +2175,11 @@ fn float_text(f: f64, out: &mut String) {
   };
 }
 
-fn write_text(v: &Var, out: &mut String) {
+pub(crate) fn write_text(v: &Var, out: &mut String) {
   match v {
     Var::None => out.push_str("none"),
     Var::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    Var::Int(i) => out.push_str(&i.to_string()),
+    Var::Int(i) => out.push_str(Decimal::new(*i).as_str()),
     Var::Float(f) => float_text(*f, out),
     Var::Float2(c) => vector(out, "@f2(", c.iter().map(|x| shortest(*x))),
     Var::Float3(c) => vector(out, "@f3(", c.iter().map(|x| shortest(*x))),
@@ -1416,24 +2517,18 @@ fn copy_slow(value: &Var) -> Var {
 
 /// `*slot = value.clone()` when either owns storage (the caller tested
 /// that): the copy, then the old value released, with the references
-/// counted in place. The VM's heap `Set` (`inline::copy_into`).
+/// counted in place. The VM's heap `Set` (`vm::copy_into`).
+///
+/// # Safety
+/// Both are a value nothing else changes meanwhile. `value` may be part of
+/// what `slot` holds, and go with it: so these are no references.
 #[inline(always)]
-pub(crate) fn assign_copy_owning(slot: &mut Var, value: &Var) {
-  let copied = clone_value(value);
-  drop_value(std::mem::replace(slot, copied));
-}
-
-/// `*slot = value.clone()`, with the references counted in place: the
-/// slow tier's `Set` (`inline::slow_op`; plain values are copied by `run`
-/// itself).
-#[inline(always)]
-pub(crate) fn assign_copy(slot: &mut Var, value: &Var) {
-  if slot.is_plain() && value.is_plain() {
-    // SAFETY: neither owns anything; the bits are a whole value.
-    unsafe { std::ptr::write(slot, std::ptr::read(value)) }
-  } else {
-    let copied = clone_value(value);
-    drop_value(std::mem::replace(slot, copied));
+pub(crate) unsafe fn assign_copy_owning(slot: *mut Var, value: *const Var) {
+  // SAFETY: the caller's; the read of `value` ends before anything is
+  // released.
+  unsafe {
+    let copied = clone_value(&*value);
+    drop_value(std::mem::replace(&mut *slot, copied));
   }
 }
 
@@ -1520,24 +2615,411 @@ mod tests {
       &original[5],
       &Var::Int(3),
     ] {
-      assign_copy(&mut slot, value);
+      // SAFETY: two values of the test, and nothing else reaches them.
+      unsafe { assign_copy_owning(&mut slot, value) };
       assert_eq!(&slot, value);
     }
     assert_eq!(Arc::strong_count(&text), 3);
     assert_eq!(Arc::strong_count(&inner), 3);
     assert_eq!(Arc::strong_count(&bytes), 3);
-    assign_copy(&mut slot, &original[0]);
+    // SAFETY: two values of the test, and nothing else reaches them.
+    unsafe { assign_copy_owning(&mut slot, &original[0]) };
     assert_eq!(Arc::strong_count(&text), 4);
     // Over itself (the VM skips this, `Set` of a slot's own value) and onto
     // a copy of the same storage.
     let same = slot.clone();
-    assign_copy(&mut slot, &same);
+    // SAFETY: two values of the test, and nothing else reaches them.
+    unsafe { assign_copy_owning(&mut slot, &same) };
     assert_eq!(Arc::strong_count(&text), 5);
     drop((slot, same, shared, original));
     assert_eq!(Arc::strong_count(&text), 1);
     assert_eq!(Arc::strong_count(&inner), 1);
     assert_eq!(Arc::strong_count(&bytes), 1);
     drop((map, fixed));
+  }
+
+  /// A map table grown key by key against a sorted list: whatever order the
+  /// keys come in, through every way to read it, and shared copies kept.
+  #[test]
+  fn a_table_grown_by_key_stays_sorted() {
+    let count = if cfg!(miri) { 300 } else { 3000 };
+    let orders: [fn(usize) -> usize; 3] = [|i| i, |i| 9999 - i, |i| i * 7919 % 10007];
+    for order in orders {
+      let mut table = Table::new();
+      let mut model = std::collections::BTreeMap::new();
+      let mut kept = None;
+      for i in 0..count {
+        // Every third sets a key that is there.
+        let key = format!("k{:05}", order(if i % 3 == 2 { i / 2 } else { i }));
+        table.set(&Arc::from(&*key), Var::Int(i as i64));
+        model.insert(key, i as i64);
+        if i == count / 2 {
+          kept = Some((table.clone(), model.clone()));
+        }
+      }
+      for (table, model) in [(table, model), kept.expect("halfway")] {
+        assert_eq!(table.len(), model.len());
+        assert_eq!(table.iter().len(), model.len());
+        let same = |((k, v), (l, w)): ((&str, &Var), (&String, &i64))| k == l && *v == Var::Int(*w);
+        assert!(table.iter().zip(&model).all(same));
+        assert!(table.iter().rev().zip(model.iter().rev()).all(same));
+        for (i, (key, n)) in model.iter().enumerate() {
+          assert_eq!(table.get(key), Some(&Var::Int(*n)));
+          assert_eq!(table.key_at(i).map(|k| &**k), Some(&**key));
+          assert_eq!(table.slot(i), Some(&Var::Int(*n)));
+        }
+        assert_eq!((table.get("none"), table.slot(model.len())), (None, None));
+        let rebuilt: Table = model.iter().map(|(k, n)| (&**k, Var::Int(*n))).collect();
+        assert_eq!(rebuilt, table);
+        assert_eq!(table.into_builder().build(), rebuilt);
+      }
+    }
+    // A table built whole, longer than a run, then grown.
+    let mut long: Table = (0..999).map(|i| (format!("{i:04}"), Var::Int(i))).collect();
+    long.set(&Arc::from("0500x"), Var::None);
+    assert_eq!(
+      (long.len(), long.key_at(501).map(|k| &**k)),
+      (1000, Some("0500x"))
+    );
+  }
+
+  /// Read in key order between additions, by every reader, with a copy kept
+  /// from before that must not see what is added after.
+  #[test]
+  fn the_order_of_keys_is_right_whenever_it_is_asked_for() {
+    let count = if cfg!(miri) { 60 } else { 600 };
+    for (every, step) in [(1, 7), (7, 1), (13, 401), (97, 599)] {
+      let mut table = Table::new();
+      let mut model = std::collections::BTreeMap::new();
+      for i in 0..count {
+        let key = format!("{}{}", "ab".repeat(i % 3), i * step % 601);
+        table.set(&Arc::from(&*key), Var::Int(i as i64));
+        model.insert(key, i as i64);
+        if i % every != 0 {
+          continue;
+        }
+        let keys = |t: &Table| t.keys().map(String::from).collect::<Vec<_>>();
+        let sorted: Vec<String> = model.keys().cloned().collect();
+        assert_eq!(keys(&table), sorted, "after {i}");
+        let last = sorted.len() - 1;
+        assert_eq!(table.key_at(last).map(|k| &**k), Some(&*sorted[last]));
+        // A value set by its place in key order, and a copy.
+        *table.slot_mut(last).expect("the last") = Var::Int(-1);
+        model.insert(sorted[last].clone(), -1);
+        let mut copy = table.clone();
+        copy.set(&Arc::from("ab"), Var::None);
+        assert_eq!(copy.len(), table.len() + 1);
+        assert_eq!(keys(&table), sorted);
+        assert_eq!(table.slot(last), Some(&Var::Int(-1)));
+      }
+    }
+  }
+
+  /// Every way the entries can be kept, against a sorted map: the table in
+  /// each round after a key was added, and all of it now and then.
+  #[test]
+  fn keys_added_and_read_in_order_by_turns() {
+    let count: usize = if cfg!(miri) { 400 } else { 12_000 };
+    let orders: [fn(usize) -> String; 5] = [
+      |i| format!("key_{i:06}"),
+      |i| format!("key_{:06}", 99_999 - i),
+      |i| format!("key_{:06}", i * 7919 % 100_003),
+      // What they start with alike gets shorter, and most of them end there.
+      |i| match i % 100 {
+        99 => "a".repeat(200 - i / 100),
+        _ => format!("{}{:04}", "a".repeat(200), i * 7919 % 100_003),
+      },
+      // Alike in eight bytes, and zeros at the end.
+      |i| format!("same_as_{}{}", i * 31 % 1009, "\0".repeat(i / 1009)),
+    ];
+    for order in orders {
+      let mut table = Table::new();
+      let mut model = std::collections::BTreeMap::new();
+      for i in 0..count {
+        let key = order(i);
+        table.set(&Arc::from(&*key), Var::Int(i as i64));
+        model.insert(key, i as i64);
+        let ends = [model.first_key_value(), model.last_key_value()];
+        for (place, end) in [0, model.len() - 1].into_iter().zip(ends) {
+          let read = (table.key_at(place).map(|k| &**k), table.slot(place));
+          let (key, n) = end.expect("not empty");
+          assert_eq!(read, (Some(&**key), Some(&Var::Int(*n))), "after {i}");
+        }
+        if i.is_multiple_of(count / 7) || i + 1 == count {
+          let same = |((k, v), (l, w)): ((&str, &Var), (&String, &i64))| {
+            k == l && *v == Var::Int(*w) && table.get(l) == Some(v)
+          };
+          assert!(table.iter().zip(&model).all(same), "after {i}");
+          assert!(table.iter().rev().zip(model.iter().rev()).all(same));
+          assert_eq!(table.iter().count(), model.len());
+          // From both ends at once, to where they meet.
+          let mut ends = table.keys();
+          let mut met = 0;
+          while let (Some(a), b) = (ends.next(), ends.next_back()) {
+            assert!(b.is_none_or(|b| a < b));
+            met += 1 + usize::from(b.is_some());
+          }
+          assert_eq!(met, model.len());
+          let placed = |(i, k): (usize, &String)| table.key_at(i).is_some_and(|a| **a == **k);
+          assert!(model.keys().enumerate().all(placed));
+        }
+      }
+    }
+  }
+
+  /// A copy is made to change it, whichever way its entries were kept.
+  #[test]
+  fn a_copy_changes_alone() {
+    let sizes: &[usize] = match cfg!(miri) {
+      true => &[5, 17, 60, 140],
+      false => &[1, 5, 16, 17, 60, 128, 129, 500, 1024, 1025, 3000],
+    };
+    let keys = |t: &Table| t.keys().map(String::from).collect::<Vec<_>>();
+    for &size in sizes {
+      // Read in key order before it is copied, or not.
+      for read in [false, true] {
+        let mut table = Table::new();
+        for i in 0..size {
+          table.set(
+            &Arc::from(format!("k{:04}", i * 7919 % 10_007)),
+            Var::Int(i as i64),
+          );
+          if read {
+            assert!(table.key_at(i / 2).is_some());
+          }
+        }
+        for place in [0, size / 2, size - 1] {
+          let mut copy = table.clone();
+          *copy.slot_mut(place).expect("an entry") = Var::None;
+          let changed = |(i, (a, b)): (usize, (&Var, &Var))| (a == b) == (i != place);
+          assert!(
+            (copy.values().zip(table.values()).enumerate()).all(changed),
+            "{size} {place}"
+          );
+          let key = table.key_at(place).expect("an entry").clone();
+          let mut copy = table.clone();
+          copy.set(&key, Var::None);
+          assert!(
+            (copy.values().zip(table.values()).enumerate()).all(changed),
+            "{size} {place}"
+          );
+          assert_eq!(copy.len(), size);
+        }
+        let mut sorted = keys(&table);
+        assert!(sorted.is_sorted() && sorted.len() == size);
+        let mut copy = table.clone();
+        for key in ["k0000x", "a", "z", "k5", "k5"] {
+          copy.set(&Arc::from(key), Var::Bool(true));
+          if let Err(i) = sorted.binary_search_by(|k| (**k).cmp(key)) {
+            sorted.insert(i, key.into());
+          }
+          assert_eq!(keys(&copy), sorted);
+          assert_eq!(copy.get(key), Some(&Var::Bool(true)));
+        }
+        assert_eq!((table.len(), copy.len()), (size, size + 4));
+        assert!(sorted.iter().all(|k| copy.get(k).is_some()));
+        assert_eq!(keys(&copy.clone().into_builder().build()), sorted);
+      }
+    }
+  }
+
+  /// The work of keeping an order, counted: whatever a program does by turns,
+  /// each key it adds causes at most so much of it, and a read none that an
+  /// added key did not leave.
+  #[test]
+  fn the_work_of_an_order_is_in_what_is_added() {
+    let work = |run: &mut dyn FnMut()| {
+      WORK.set(0);
+      run();
+      WORK.get()
+    };
+    let orders: [fn(usize) -> String; 4] = [
+      |i| format!("key_{i:07}"),
+      |i| format!("key_{:07}", 9_999_999 - i),
+      |i| format!("key_{:07}", i * 7919 % 100_003),
+      |i| match i % 50 {
+        49 => "a".repeat(1000usize.saturating_sub(i / 50)),
+        _ => format!("{}{:07}", "a".repeat(1000), i * 7919 % 100_003),
+      },
+    ];
+    let sizes: &[usize] = if cfg!(miri) {
+      &[300]
+    } else {
+      &[300, 3000, 40_000]
+    };
+    for &size in sizes {
+      let log = size.ilog2() as usize;
+      for (o, order) in orders.iter().enumerate() {
+        // The keys that are alike for long are slow to compare.
+        let size = if o == 3 { size.min(5000) } else { size };
+        for every in [1, 2, 3, 31, 33, 200, 1500] {
+          let mut table = Table::new();
+          let total = work(&mut || {
+            for i in 0..size {
+              table.set(&Arc::from(order(i)), Var::None);
+              if i % every == 0 {
+                assert!(table.key_at(i / 2).is_some());
+              }
+            }
+          });
+          let most = match every {
+            1..=3 => 2 * log + 8,
+            _ => 2 * log + 2 * MERGED,
+          };
+          assert!(total <= size * most, "{size} {o} {every}: {}", total / size);
+          // Reading again is free, and so is a copy nothing is added to.
+          let copies = work(&mut || {
+            table.key_at(0);
+          });
+          assert!(copies <= every * (2 * log + 2) + 2 * size);
+          let copies = work(&mut || {
+            for _ in 0..10 {
+              assert!(table.clone().key_at(0).is_some());
+              let mut copy = table.clone();
+              copy.slot_mut(0);
+              assert!(table.key_at(1).is_some() && copy.key_at(1).is_some());
+            }
+          });
+          assert_eq!(copies, 0);
+        }
+      }
+    }
+    // Copies of a table whose order nothing asked for: it is sorted once.
+    let mut table = Table::new();
+    let size = if cfg!(miri) { 300 } else { 5000 };
+    for i in 0..size {
+      table.set(&Arc::from(orders[2](i)), Var::None);
+    }
+    let copies = work(&mut || {
+      for i in 0..100 {
+        let mut copy = table.clone();
+        copy.set(&Arc::from(format!("new {i}")), Var::None);
+        assert!(copy.key_at(0).is_some());
+      }
+    });
+    // Each puts one place among the others'.
+    assert!(copies < (100 + 20) * size, "{}", copies / size);
+    let mut copy = table.clone();
+    let turns = work(&mut || {
+      for i in size..2 * size {
+        copy.set(&Arc::from(orders[2](i)), Var::None);
+        assert!(copy.key_at(0).is_some());
+      }
+    });
+    assert!(turns < 40 * size, "{}", turns / size);
+  }
+
+  /// Keys made to have hashes that begin their search at one place: the
+  /// index goes over to a hash that nobody can make keys for.
+  #[test]
+  fn keys_that_collide_cost_no_more_than_a_few_steps() {
+    let (bits, count) = if cfg!(miri) { (8, 70) } else { (11, 600) };
+    let bad = (0u64..)
+      .map(|i| format!("{i:x}"))
+      .filter(|key| crate::hash::short(key.as_bytes()).trailing_zeros() >= bits);
+    let bad: Vec<Arc<str>> = bad.take(count).map(Arc::from).collect();
+    let mut table = Table::new();
+    for (i, key) in bad.iter().enumerate() {
+      table.set(key, Var::Int(i as i64));
+    }
+    let TableRepr::Map(entries) = &table.0 else {
+      panic!("a table of its own keys")
+    };
+    let index = entries.index.as_ref().expect("a large one");
+    assert!(index.secret.is_some(), "found a place for each in reach");
+    for (i, key) in bad.iter().enumerate() {
+      assert_eq!(table.get(key), Some(&Var::Int(i as i64)));
+      assert_eq!(table.get(&format!("{key}.")), None);
+    }
+    let mut sorted = bad;
+    sorted.sort();
+    assert!(table.keys().eq(sorted.iter().map(|k| &**k)));
+    // As many that are not made up stay with the fast one.
+    let mut fair = Table::new();
+    for i in 0..count {
+      fair.set(&Arc::from(format!("key_{i}")), Var::None);
+    }
+    let TableRepr::Map(entries) = &fair.0 else {
+      panic!("a table of its own keys")
+    };
+    let index = entries.index.as_ref().expect("a large one");
+    assert!(index.secret.is_none());
+  }
+
+  #[test]
+  fn keys_are_searched_for_in_the_order_of_texts() {
+    let mut keys: Vec<Arc<str>> = [
+      "",
+      "\0",
+      "a",
+      "a\0",
+      "a\0\0",
+      "ab",
+      "abc",
+      "abcd",
+      "abcde",
+      "abcdef",
+      "abcdefg",
+      "abcdefgh",
+      "abcdefgh\0",
+      "abcdefghi",
+      "abcdefgi",
+      "b",
+      "ba",
+      "é",
+      "éa",
+      "\u{10ffff}",
+      "zzzzzzzzz",
+      "zzzzzzzzza",
+    ]
+    .map(Arc::from)
+    .to_vec();
+    keys.sort();
+    for left_out in 0..keys.len() {
+      let mut some = keys.clone();
+      let gone = some.remove(left_out);
+      assert_eq!(search(&some, &gone), Err(left_out), "{gone:?}");
+      for (i, key) in some.iter().enumerate() {
+        assert_eq!(search(&some, key), Ok(i), "{key:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn a_text_goes_into_storage_nothing_else_holds() {
+    let mut slot = Var::string("1234");
+    let at = |v: &Var| v.as_str().map(str::as_ptr);
+    let before = at(&slot);
+    assign_text(&mut slot, "5678");
+    assert_eq!((slot.as_str(), at(&slot)), (Some("5678"), before));
+    let kept = slot.clone();
+    assign_text(&mut slot, "abcd");
+    assert_eq!((kept.as_str(), slot.as_str()), (Some("5678"), Some("abcd")));
+    assign_text(&mut slot, "longer");
+    assert_eq!(slot.as_str(), Some("longer"));
+    let mut number = Var::Int(3);
+    assign_text(&mut number, "");
+    assert_eq!(number.as_str(), Some(""));
+  }
+
+  #[test]
+  fn decimals_are_the_standard_ones() {
+    for n in [
+      0,
+      1,
+      -1,
+      9,
+      10,
+      -10,
+      99,
+      100,
+      12345,
+      i64::MAX,
+      i64::MIN,
+      i64::MIN + 1,
+    ] {
+      assert_eq!(Decimal::new(n).as_str(), n.to_string());
+    }
   }
 
   #[test]
@@ -1571,6 +3053,24 @@ mod tests {
     assert_eq!(Var::float2(0.1, 0.2).text(), "@f2(0.1 0.2)");
     assert_eq!(Var::float2(0.1, 0.2).to_string(), "@f2(0.1 0.2)");
     // Display stays source syntax, round-trippable.
+    for f in [
+      3.0,
+      -3.0,
+      0.0,
+      -0.0,
+      1e15,
+      9999999999999998.0,
+      1e16,
+      -1e15,
+      2.5,
+      f64::NAN,
+      f64::INFINITY,
+    ] {
+      let whole = f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16;
+      if whole {
+        assert_eq!(Var::Float(f).text(), format!("{f:.0}"));
+      }
+    }
     assert_eq!(Var::Float(3.0).to_string(), "3.0");
     assert_eq!(Var::string("a").to_string(), "\"a\"");
   }

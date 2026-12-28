@@ -13,7 +13,7 @@ How a Rust program (the host) adds its own shards and runs Otter scripts on them
 
 Depend on them by path or git. Host shards live in the host's own crate, and nothing in this repository needs to know about them.
 
-**Build with the same flags.** Native builds here align branch targets (`.cargo/config.toml`: `-C llvm-args=-align-all-nofallthru-blocks=4` for aarch64 and x86_64), and the runtime's measured speed assumes it: without it the VM's speed depends on where unrelated code lands, up to 40 percent either way ([runtime overview](runtime-performance-overview.md), lesson 7). A host's own workspace does not inherit that file; copy the `[target...]` entry into the host's `.cargo/config.toml`. A release build of `otter-core` without it prints a warning (shown for path and workspace dependencies).
+**Build with the same flags.** Native builds here align branch targets and let every instruction of the VM's loop end in its own jump (`.cargo/config.toml`, the `llvm-args` for aarch64 and x86_64), and the runtime's measured speed assumes both: without the alignment it depends on where unrelated code lands, up to 40 percent either way, and without the second an arithmetic loop takes 8.9 ms instead of 5.5 ([runtime overview](runtime-performance-overview.md), lessons 7 and 10). A host's own workspace does not inherit that file; copy the `[target...]` entry into the host's `.cargo/config.toml`. A release build of `otter-core` without it prints a warning (shown for path and workspace dependencies).
 
 ## 2. A host shard
 
@@ -361,7 +361,7 @@ match tool.call_with(&input, &options) {
 
 - **Loading:** `Tool::load` reads `@include` and `@read` files from the filesystem; `Tool::load_with` takes defines and any `Files` (§3). `files()` lists what the script read, for a host that reloads tools when they change. The top-level code must only build the definition: no I/O, waiting or clock (`ToolError::Definition` otherwise). The function's declared input must accept the call table, checked at load.
 - **What a tool may use** is the catalog it loads with: a host's list of forbidden shards is a smaller catalog. `effects()` reports what a call may do (I/O, waiting, the clock, randomness, undeclared host effects), inferred through everything the function calls; a tool with `Effects::NONE` only computes. Effects are declared by shards, a trusted contract, not a sandbox.
-- **Calling:** each call runs the function, composed once at load, on a fresh mesh on the calling thread, and blocks until it finishes, fails, is cancelled (`CallOptions::cancel`, an `otter_core::CancelToken` cancelled from any thread) or times out; `services` go into the call's mesh (§2). With a cancellation token, a time limit or `fuel` (a bound on the work, in engine dispatches and VM instructions plus a unit per byte native shards allocate), the call runs metered (`otter_core::Budget`, `Mesh::tick_budgeted`): they are checked every 4,096 units, so even a loop that never suspends stops. The metered engine is slower on compute-heavy code (measured +30 to +65 percent on simple VM operations, about three times on constructors), and a call with none of the three runs unmetered; the plain runtime pays nothing for budgets. A call is done when its function is: wires it spawned are cancelled when it returns. From async code call it on a blocking thread (`tokio::task::spawn_blocking`). A `Tool` is cheap to clone and `Send + Sync`; calls are independent and may run concurrently. While the function waits the calling thread sleeps (`Mesh::wait`), and wakes when the I/O completes (its waker fires, from any thread), a timed `Pause` is due, the time limit passes or the token is cancelled: a waiting call costs no CPU, and a cancellation ends it at once.
+- **Calling:** each call runs the function, composed once at load, on a fresh mesh on the calling thread, and blocks until it finishes, fails, is cancelled (`CallOptions::cancel`, an `otter_core::CancelToken` cancelled from any thread) or times out; `services` go into the call's mesh (§2). With a cancellation token, a time limit or `fuel` (a bound on the work, see §8 for what a unit is), the call runs metered (`otter_core::Budget`, `Mesh::tick_budgeted`): they are checked every 4,096 units, so even a loop that never suspends stops. What a budget costs is in [benchmarks.md](benchmarks.md#with-a-work-limit); a call with none of the three runs unmetered, and the plain runtime pays nothing for budgets. A call is done when its function is: wires it spawned are cancelled when it returns. From async code call it on a blocking thread (`tokio::task::spawn_blocking`). A `Tool` is cheap to clone and `Send + Sync`; calls are independent and may run concurrently. While the function waits the calling thread sleeps (`Mesh::wait`), and wakes when the I/O completes (its waker fires, from any thread), a timed `Pause` is due, the time limit passes or the token is cancelled: a waiting call costs no CPU, and a cancellation ends it at once.
 - **Files:** a call is confined to its `working-dir` by default: unless `CallOptions::services` holds an `FsAccess`, the call gets `FsAccess::within(working_dir)`, or no file access when the working directory is empty or does not exist. Tools are usually written by models, which rarely scope their own files; a host that wants another policy inserts it (`FsAccess::unrestricted()`, `read_only()`, another root). `otter tool` passes the current directory.
 - **The command line:** `otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file>` prints the definition as JSON; `otter tool [--allow-shell] [--sandbox-ro] [--no-network] <file> '<json arguments>'` calls it, printing the output on standard output and the log on standard error. By default `otter tool` omits `otter-shell` (`Process.*` and `Shell.*`) so tool calls stay within the `FsAccess::within` confinement above; when `--allow-shell` is passed, `otter tool` installs a root `ProcessSandbox` confined to `working-dir` (tightened by `--sandbox-ro` and `--no-network`) so spawned processes and PTY shells obey OS-level write confinement too. The `otter` binary has TLS by default (its `tls` feature, `otter-io`'s `rustls-ring`); `otter-io` itself has none by default, so an embedding host picks `rustls-ring` or `native-tls`.
 
@@ -421,3 +421,62 @@ services.insert(ProcessHostService::new(ApprovalHost));
 - `ProcessDecision`: `Allow`, `Rewrite { program, args, raw_tail, env, cwd, apply_builtin_sandbox }`, `Handled(ProcessOutput)` (bypasses local spawn completely), or `Deny(reason)`.
 - `ShellDecision` (with feature `pty`): `Allow`, `Rewrite { program, args, dialect, env, cwd, apply_builtin_sandbox }`, `Transport { transport: Arc<dyn ShellTransport>, dialect }` (supplies a custom remote/virtual PTY transport), or `Deny(reason)`.
 - **Mobile targets (iOS/tvOS/visionOS/watchos):** `portable-pty` and local OS process spawning are compiled out; hosts on those targets register a `ProcessHost` returning `ProcessDecision::Handled` / `ShellDecision::Transport` so the same scripts run transparently over remote transports.
+
+## 8. Moving to the register VM (December 2026)
+
+What a host has to know that was built against the runtime before it (`06a1999`). The public items were compared with `cargo public-api`; crates not named here have not changed.
+
+### What may not compile
+
+Only `otter-core` changed, and only in places few hosts touch:
+
+| Was | Now |
+|---|---|
+| `Revisions::install` | not public; meshes call it |
+| `math::MixedSpec`, `math::Mixed<S>` | gone; `Math.Mod`, `Max` and `Min` are `BinarySpec` like the other operations, and `BinOp` has `Mod`, `Max`, `Min` (a `match` on it needs them) |
+| `leaf::Update::Compiled` is `Binding` | `UpdateCode`: the whole variable, a slot, or a key |
+
+Added, with defaults, so that nothing has to be written: `LeafShard::activate_owned` and `PureOp::apply_owned`, called instead of `activate` and `apply` when nothing reads the input afterwards, so a shard may change it into its output; `Meter::grow`, for a shard that charges for a value it lets grow. Nothing was taken from `otter-lang`, `otter-io`, `otter-text`, `otter-sqlite` or `otter-shell`.
+
+A `LeafShard` that keeps no state and declares no effects is now one instruction of the VM. If yours declares `Effects::NONE` and does have effects, that was wrong before and may show now.
+
+### What scripts can do that they could not
+
+- `value | Update(t "key")` sets one entry. On a table with fixed keys the key is a literal, checked when compiling with the value's type. On an open table it is any String, and a new one is added.
+- `{} | Var(t)` declares an open table, as `[] | Var(xs)` does a sequence of anything. Its values are `Any`: read them with `Take(key) | ExpectInt` or the like.
+- `String.ByteLength` is a text's length in bytes, at once. `Count` counts characters, as before.
+
+### What behaves differently
+
+- `{} | Var(t)` had the type "a table without keys", so `t.name` was an error when compiling. It is now `none` when there is no such entry, as for any open table.
+- **Fuel is counted differently.** The same program spends other numbers than before: over 21,770 generated programs from 0.60 to 3.3 times as many units, 0.88 in the middle; 89 in a hundred spend less or the same. Do not compare a stored count with a new one.
+- Out of fuel through one large charge now says `out-of-fuel`, as it does through many small ones. It could say `expansion-budget`, a message for compile time.
+- Which node counts as a frame of its own changed (`SubFlow`, `Match`, `All`, `Any` run inside their parent), which shows in dispatch counts and in nothing a script sees.
+
+Nothing else is known. 30,000 generated programs, those that compile and those that do not, gave the same value, failure and mesh state as before.
+
+### Limits: what a unit is
+
+One unit is one composed instruction or one step of the engine, however the VM runs it. Beyond that:
+
+- A push costs 32 units, a new key the bytes it adds. That is so whoever else holds the sequence or table, though a shared one is copied whole.
+- A few shards charge for what they read: `Count` and `String.CodePoints` a unit for 16 bytes of text, `ExpectIntSeq` and its kin one an element.
+- **Everything else is not charged by size.** `Sort`, `String.ToUpper`, comparing long texts, `ToJson`: one unit each, however long the value. The size of values is not limited at all.
+
+So for a host with limits: measure your scripts' `RunBudget::fuel_used` again and set the bound from that, with room; set a `deadline` too, since fuel does not see large values; and do not take either for a bound on memory.
+
+### The compiler flags
+
+Copy `[target.…] rustflags` from this repository's `.cargo/config.toml` into your workspace's: Cargo does not take them from a dependency. There are two kinds:
+
+- `align-all-nofallthru-blocks` puts jump targets on fixed boundaries. Without it a change anywhere in the program can move the VM's loop and its speed.
+- `tail-dup-pred-size` and `tail-dup-succ-size` let LLVM end every instruction of the loop with its own jump, on x86-64. Without them the runtime chooses a loop of another shape by itself.
+
+A build without them is as correct, and the release build of `otter-core` prints a warning. How much slower it is, row by row, is the second column of [benchmarks.md](benchmarks.md#all-programs): mostly a few percent, and up to 40 % on some. They apply to your whole program, which gets some 5 % larger.
+
+### Not promised yet
+
+- **Compiling source you do not trust.** Limits are on running only; a hostile source can take seconds and gigabytes to compile. [The design for it](bounded-compiling.md) is decided on and not begun.
+- **Bounded values** while running: see above.
+- **Saving a wait** and taking it up in another process.
+- **A stable interface.** There are no releases yet: pin a commit.

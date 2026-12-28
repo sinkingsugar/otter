@@ -349,6 +349,39 @@ fn take_kind_error(input: &Var, key: &Var) -> Error {
   ))
 }
 
+/// `Update` of a key: `value` becomes the entry of `table` under the key,
+/// or at the place in key order an Int says.
+pub(crate) fn set_entry(
+  table: &mut Var,
+  key: &Var,
+  value: &Var,
+  meter: Option<&crate::compose_time::Meter>,
+) -> Result<()> {
+  let Var::Table(table) = table else {
+    return Err(Error::Activation(format!(
+      "Update: a key needs a table, got {}",
+      kind_name(table)
+    )));
+  };
+  if let Some(meter) = meter {
+    meter.nest(value)?;
+    let entry = std::mem::size_of::<(Arc<str>, Var)>();
+    let adds = matches!(key, Var::String(key) if !table.contains_key(key));
+    let bytes = (table.len() + usize::from(adds)) * entry;
+    let added = if adds { entry } else { 0 };
+    meter.grow(bytes, added, table.is_shared())?;
+  }
+  match key {
+    Var::Int(slot) => match table.slot_mut(*slot as usize) {
+      Some(entry) => *entry = value.clone(),
+      None => return Err(Error::Activation("Update: input type mismatch".into())),
+    },
+    Var::String(key) => table.set(key, value.clone()),
+    _ => return Err(Error::Activation("Update: the key must be a String".into())),
+  }
+  Ok(())
+}
+
 // --- TakePath (the lenient path `t.a.0?`) ---
 
 pub static TAKE_PATH_PARAMS: &[ParamDecl] = &[decl(
@@ -654,12 +687,7 @@ impl LeafShard for Push {
         Var::Seq(items) => (items.len() + 1) * std::mem::size_of::<Var>(),
         _ => 0,
       };
-      if shared {
-        meter.allocate(bytes)?;
-      } else {
-        meter.admit(bytes)?;
-        meter.charge(std::mem::size_of::<Var>() as u64)?;
-      }
+      meter.grow(bytes, std::mem::size_of::<Var>(), shared)?;
     }
     ctx.set(*b, Var::None);
     let seq = match current.into_seq() {
@@ -911,6 +939,18 @@ pub const STRING_FORMAT_DESC: ShardDesc = ShardDesc {
 
 pub struct StringFormat;
 
+/// The items' text, one after the other.
+pub(crate) fn format<'a, T>(
+  items: impl Iterator<Item = &'a Var>,
+  done: impl FnOnce(&str) -> T,
+) -> Result<T> {
+  let write = |out: &mut String| {
+    items.for_each(|item| crate::var::write_text(item, out));
+    Ok(())
+  };
+  crate::var::write_then(write, done)
+}
+
 impl LeafShard for StringFormat {
   type Compiled = ();
   type State = ();
@@ -954,10 +994,6 @@ impl LeafShard for StringFormat {
         "String.Format: input is not a sequence".into(),
       ));
     };
-    let mut out = String::new();
-    for item in items.iter() {
-      out.push_str(&item.text());
-    }
-    Ok(Flow::Next(Var::from_string(Arc::from(out))))
+    format(items.iter(), Var::string).map(Flow::Next)
   }
 }

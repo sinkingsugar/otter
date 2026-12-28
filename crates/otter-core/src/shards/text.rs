@@ -7,13 +7,15 @@
 //! (`IsInt`, `IsFloat`, `IsBool`, `IsString`, `IsBytes`, `IsSeq`,
 //! `IsTable`), `Fail` and `Sort`, then `String.CodePoints`,
 //! `String.FromCodePoints`, `String.CleanUTF8`, `HexToBytes`,
-//! `BytesToInts`, `IntsToBytes`, `String.PadStart` and `String.PadEnd`.
+//! `BytesToInts`, `IntsToBytes`, `String.PadStart`, `String.PadEnd` and
+//! `String.ByteLength`.
 //! All leaf shards. The first group does not run at compose time (not on
 //! the audited list in `compose_time.rs`, its work not charged to the
 //! meter); the second does, charged by size.
 //!
 //! Strings are measured in characters, as `Count` does: `Slice` on a
-//! string takes characters, never a part of one.
+//! string takes characters, never a part of one. `String.ByteLength` alone
+//! counts bytes.
 
 use std::sync::Arc;
 
@@ -23,6 +25,7 @@ use super::*;
 use crate::compose_time::Meter;
 use crate::instance::{InstanceCtx, LeafCtx};
 use crate::shard::Flow;
+use crate::var::build_text;
 
 pub static STRING_JOIN: ShardType = leaf_type::<Join>();
 pub static STRING_SPLIT: ShardType = leaf_type::<Split>();
@@ -52,6 +55,7 @@ pub static IS_SEQ: ShardType = leaf_type::<Pure<IsType<IsSeqK>>>();
 pub static IS_TABLE: ShardType = leaf_type::<Pure<IsType<IsTableK>>>();
 pub static FAIL: ShardType = leaf_type::<Fail>();
 pub static SORT: ShardType = leaf_type::<Sort>();
+pub static STRING_BYTE_LENGTH: ShardType = leaf_type::<Pure<ByteLengthOp>>();
 pub static STRING_CODE_POINTS: ShardType = leaf_type::<Pure<CodePointsOp>>();
 pub static STRING_FROM_CODE_POINTS: ShardType = leaf_type::<Pure<FromCodePointsOp>>();
 pub static STRING_CLEAN_UTF8: ShardType = leaf_type::<Pure<CleanUtf8Op>>();
@@ -152,8 +156,18 @@ impl LeafShard for Join {
   fn activate(sep: &Operand, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
     let sep = text_of(sep, ctx);
     let items = input.as_seq().unwrap_or(&[]);
-    let mut out = String::new();
-    for (i, item) in items.iter().enumerate() {
+    join(items.iter(), &sep, Var::string).map(Flow::Next)
+  }
+}
+
+/// The items, all Strings, with `separator` between them.
+pub(crate) fn join<'a, T>(
+  items: impl Iterator<Item = &'a Var>,
+  separator: &str,
+  done: impl FnOnce(&str) -> T,
+) -> Result<T> {
+  let write = |out: &mut String| {
+    for (i, item) in items.enumerate() {
       let Some(s) = item.as_str() else {
         return Err(fail(
           "String.Join",
@@ -161,12 +175,13 @@ impl LeafShard for Join {
         ));
       };
       if i > 0 {
-        out.push_str(&sep);
+        out.push_str(separator);
       }
       out.push_str(s);
     }
-    Ok(Flow::Next(Var::from_string(Arc::from(out))))
-  }
+    Ok(())
+  };
+  crate::var::write_then(write, done)
 }
 
 // --- String.Split ---
@@ -238,6 +253,10 @@ impl LeafShard for Split {
     let text = input.as_str().unwrap_or("");
     let parts: Vec<Var> = if c.keep {
       text.split_inclusive(&*sep).map(Var::string).collect()
+    } else if let [byte] = *sep.as_bytes()
+      && byte.is_ascii()
+    {
+      split_at(text, byte)
     } else {
       text.split(&*sep).map(Var::string).collect()
     };
@@ -253,6 +272,22 @@ impl LeafShard for Split {
 }
 
 // --- String.Replace ---
+
+/// The parts between the places an ASCII character is at. Counted first, so
+/// that the sequence is made once (from Gemini's entry, dc86d09).
+fn split_at(text: &str, byte: u8) -> Vec<Var> {
+  let count = text.bytes().filter(|b| *b == byte).count();
+  let mut parts = Vec::with_capacity(count + 1);
+  let mut from = 0;
+  for (at, b) in text.bytes().enumerate() {
+    if b == byte {
+      parts.push(Var::string(&text[from..at]));
+      from = at + 1;
+    }
+  }
+  parts.push(Var::string(&text[from..]));
+  parts
+}
 
 static REPLACE_PARAMS: &[ParamDecl] = &[
   decl(
@@ -323,10 +358,56 @@ impl LeafShard for Replace {
     }
     let replacement = text_of(&c.replacement, ctx);
     let text = input.as_str().unwrap_or("");
-    Ok(Flow::Next(Var::from_string(Arc::from(
-      text.replace(&*find, &replacement),
-    ))))
+    build_text(|out| {
+      let mut rest = text;
+      while let Some(at) = find_text(rest, &find) {
+        out.push_str(&rest[..at]);
+        out.push_str(&replacement);
+        rest = &rest[at + find.len()..];
+      }
+      out.push_str(rest);
+      Ok(())
+    })
+    .map(Flow::Next)
   }
+  fn activate_owned(
+    c: &ReplaceCompiled,
+    state: &mut (),
+    ctx: &mut impl LeafCtx,
+    input: &mut Var,
+  ) -> Result<Flow> {
+    if let (Operand::Const(find), Operand::Const(by)) = (&c.find, &c.replacement)
+      && let (Some(find), Some(by)) = (find.as_str(), by.as_str())
+      && find.len() == by.len()
+      && !find.is_empty()
+      && let Var::String(text) = input
+      && let Some(text) = Arc::get_mut(&mut **text)
+    {
+      // A text nothing else holds, and as long afterwards.
+      let mut from = 0;
+      while let Some(at) = find_text(&text[from..], find) {
+        // SAFETY: a whole text goes where a whole text of its length was,
+        // so the bytes are still a text.
+        let place = unsafe { &mut text.as_bytes_mut()[from + at..][..by.len()] };
+        place.copy_from_slice(by.as_bytes());
+        from += at + by.len();
+      }
+      return Ok(Flow::Next(std::mem::take(input)));
+    }
+    Self::activate(c, state, ctx, input)
+  }
+}
+
+/// Where `part`, which is not empty, first is in `text`. In a short text
+/// looked for place by place: the standard search prepares more than that
+/// costs.
+fn find_text(text: &str, part: &str) -> Option<usize> {
+  if text.len() > 64 {
+    return text.find(part);
+  }
+  // A match of whole texts starts and ends between characters.
+  let mut windows = text.as_bytes().windows(part.len());
+  windows.position(|window| window == part.as_bytes())
 }
 
 // --- String.Contains, String.Starts, String.Ends ---
@@ -415,7 +496,8 @@ impl<K: ProbeKind> LeafShard for TextProbe<K> {
 // --- String.Trim, String.ToUpper, String.ToLower ---
 
 macro_rules! string_op {
-  ($op:ident, $name:literal, $summary:literal, $help:literal, |$s:ident| $body:expr) => {
+  ($op:ident, $name:literal, $summary:literal, $help:literal, |$s:ident| $body:expr
+   $(, in place: $change:expr)?) => {
     pub struct $op;
     impl PureOp for $op {
       const DESC: ShardDesc = pure_desc(
@@ -434,6 +516,18 @@ macro_rules! string_op {
           .ok_or_else(|| fail($name, "input is not a string"))?;
         $body
       }
+      $(fn apply_owned(input: &mut Var) -> Result<Var> {
+        // An ASCII text nothing else holds, changed where it is.
+        if let Var::String(text) = input
+          && text.is_ascii()
+          && let Some(text) = Arc::get_mut(&mut **text)
+        {
+          let change: fn(&mut str) = $change;
+          change(text);
+          return Ok(std::mem::take(input));
+        }
+        Self::apply(input)
+      })?
     }
   };
 }
@@ -450,14 +544,32 @@ string_op!(
   "String.ToUpper",
   "Converts a string to upper case.",
   "Unicode case mapping (`ß` becomes `SS`).",
-  |s| Ok(Var::from_string(Arc::from(s.to_uppercase())))
+  |s| if s.is_ascii() {
+    build_text(|out| {
+      out.push_str(s);
+      out.make_ascii_uppercase();
+      Ok(())
+    })
+  } else {
+    Ok(Var::string(&s.to_uppercase()))
+  },
+  in place: str::make_ascii_uppercase
 );
 string_op!(
   ToLowerOp,
   "String.ToLower",
   "Converts a string to lower case.",
   "Unicode case mapping.",
-  |s| Ok(Var::from_string(Arc::from(s.to_lowercase())))
+  |s| if s.is_ascii() {
+    build_text(|out| {
+      out.push_str(s);
+      out.make_ascii_lowercase();
+      Ok(())
+    })
+  } else {
+    Ok(Var::string(&s.to_lowercase()))
+  },
+  in place: str::make_ascii_lowercase
 );
 string_op!(
   EncodeUriOp,
@@ -1170,6 +1282,28 @@ fn int_seq(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
 /// A sequence of `len` elements is about to be allocated.
 fn allocate_seq(meter: &Meter, len: usize) -> Result<()> {
   meter.allocate(len.saturating_mul(std::mem::size_of::<Var>()))
+}
+
+pub struct ByteLengthOp;
+impl PureOp for ByteLengthOp {
+  const DESC: ShardDesc = pure_desc(
+    "String.ByteLength",
+    crate::shard_doc!("Outputs how many bytes a string takes as UTF-8, without reading it."),
+    crate::shard_doc!(
+      "The size as stored or sent, known at once however long the string is. `Count` counts characters, which it has to read: `\"hé\"` has 2 characters and 3 bytes, and only for ASCII text are the two the same."
+    ),
+    InputDesc::Types(STRING),
+    OutputDesc::Fixed(TypeName::Int),
+  );
+  fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
+    one_of(input, STRING, Type::int())
+  }
+  fn apply(input: &Var) -> Result<Var> {
+    let text = input
+      .as_str()
+      .ok_or_else(|| fail("String.ByteLength", "input is not a string"))?;
+    Ok(Var::Int(text.len() as i64))
+  }
 }
 
 pub struct CodePointsOp;

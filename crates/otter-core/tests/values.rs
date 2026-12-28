@@ -195,10 +195,7 @@ fn literal_key_take_on_a_fixed_table_is_an_indexed_read() {
     take(val(Var::string("b"))),
   ]));
   let compiled = mesh.compile("w", Type::none()).unwrap();
-  assert_eq!(
-    compiled.flow.instruction_kinds(),
-    ["const-drop", "take-slot"]
-  );
+  assert_eq!(compiled.flow.instruction_kinds(), ["const", "take-slot"]);
   let id = mesh.spawn(&compiled, Var::None).unwrap();
   mesh.run(10);
   assert_eq!(mesh.take_outcome(id), Some(Outcome::Completed(Var::Int(2))));
@@ -209,7 +206,7 @@ fn literal_key_take_on_a_fixed_table_is_an_indexed_read() {
   mesh.declare_var("open", record.clone(), true);
   mesh.add_wire(wire(vec![konst(record.clone()), take(var("key"))]));
   let compiled = mesh.compile("w", Type::none()).unwrap();
-  assert_eq!(compiled.flow.instruction_kinds(), ["const-drop", "take"]);
+  assert_eq!(compiled.flow.instruction_kinds(), ["const", "take"]);
 
   // A map-represented value admitted by the fixed type (a host value) is
   // read by position too: its sorted entries are the slots.

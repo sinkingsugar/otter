@@ -1,0 +1,20 @@
+@fn(Fold input: Int output: Int params: {xs: [Int]} {
+  = i
+  xs | Take(i) = v
+  i | If({IsLessEqual(0)} {v} {i | Math.Subtract(1) | Fold(xs: xs) | Math.Add(v)})
+})
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  0 | Var(sum)
+  [2 7 11 8 4 19 6 1 5 13 3 12 9 10 17 21] = xs
+  Repeat({ 15 | Fold(xs: xs) | Math.Add(sum) | Update(sum) } times: 6500)
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " sum] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main { RunSingle RunSingle })
+@mesh(m)
+@schedule(m main)
+@run(m)

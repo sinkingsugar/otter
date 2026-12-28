@@ -1,0 +1,21 @@
+// The fields of `line` are checked when the script is compiled, not when a
+// customer's order comes in: `line.unit` would not compile.
+@fn(Price input: {item: String units: Int} output: Int params: {} {
+  = line
+  line.item
+  | Match(["pen" {120} "book" {1450}] default: {0})
+  | Math.Multiply(line.units)
+})
+
+// A wire is a program of its own. While one waits, the others go on.
+@wire(quote {
+  Pause(0.2)
+  Price
+})
+
+{item: "pen" units: 3} | Spawn(quote) = pens
+{item: "book" units: 2} | Spawn(quote) = books
+
+Wait(pens) | ExpectInt = a
+Wait(books) | ExpectInt = b
+["Total: " (a | Math.Add(b))] | String.Format | Log

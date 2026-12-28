@@ -125,12 +125,7 @@ fn meter_change(meter: &Meter, current: &Var, grown: usize, moved: usize) -> Res
   // The slot and `current` each hold a reference.
   let shared = matches!(current, Var::Seq(items) if Arc::strong_count(items) > 2);
   let bytes = grown.saturating_mul(VAR_SIZE);
-  if shared {
-    meter.allocate(bytes)
-  } else {
-    meter.admit(bytes)?;
-    meter.charge(moved.saturating_mul(VAR_SIZE) as u64)
-  }
+  meter.grow(bytes, moved.saturating_mul(VAR_SIZE), shared)
 }
 
 // --- AppendTo, PrependTo ---
@@ -150,6 +145,13 @@ pub enum Collection {
 pub struct XPendCompiled {
   binding: Binding,
   collection: Collection,
+}
+
+impl XPendCompiled {
+  /// The variable, if it is a String.
+  pub(crate) fn text(&self) -> Option<Binding> {
+    matches!(self.collection, Collection::String).then_some(self.binding)
+  }
 }
 
 /// `AppendTo` (`FRONT` false) and `PrependTo`.
@@ -248,10 +250,8 @@ impl<const FRONT: bool> LeafShard for XPend<FRONT> {
           meter.allocate(have.len() + add.len())?;
         }
         let (first, second) = if FRONT { (add, have) } else { (have, add) };
-        let mut text = String::with_capacity(have.len() + add.len());
-        text.push_str(first);
-        text.push_str(second);
-        ctx.set(b, Var::from_string(Arc::from(text)));
+        let text = crate::var::concat_text(first, second);
+        ctx.set(b, Var::from_string(text));
       }
       Collection::Bytes => {
         let current = ctx.get(b);
@@ -265,10 +265,8 @@ impl<const FRONT: bool> LeafShard for XPend<FRONT> {
           meter.allocate(have.len() + add.len())?;
         }
         let (first, second) = if FRONT { (add, have) } else { (have, add) };
-        let mut bytes = Vec::with_capacity(have.len() + add.len());
-        bytes.extend_from_slice(first);
-        bytes.extend_from_slice(second);
-        ctx.set(b, Var::from_bytes(Arc::from(bytes)));
+        let bytes = crate::var::concat_bytes(first, second);
+        ctx.set(b, Var::from_bytes(bytes));
       }
     }
     Ok(Flow::Next(input.clone()))

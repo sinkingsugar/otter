@@ -1,0 +1,7 @@
+b1_fibonacci plain 31.149 ms	b1_fibonacci budget 36.749 ms
+c1_calls plain 10.276 ms	c1_calls budget 10.698 ms
+c2_mutual plain 14.929 ms	c2_mutual budget 18.046 ms
+c3_tak plain 0.918 ms	c3_tak budget 1.069 ms
+c4_text_tree plain 2.220 ms	c4_text_tree budget 2.401 ms
+c5_split_sum plain 1.877 ms	c5_split_sum budget 2.273 ms
+b7_pure_math plain 14.464 ms	b7_pure_math budget 14.100 ms

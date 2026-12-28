@@ -1,0 +1,21 @@
+@fn(Fib input: Float output: Float params: {} {
+  = n
+  n | If({IsLessEqual(1.0)} {n} {
+    n | Math.Subtract(1.0) | Fib = a
+    n | Math.Subtract(2.0) | Fib = b
+    a | Math.Add(b)
+  })
+})
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  25.0 | Fib | ToInt = sum
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " sum] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main { RunSingle RunSingle })
+@mesh(m)
+@schedule(m main)
+@run(m)

@@ -802,7 +802,9 @@ mod tests {
       .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     transport.close();
-    assert!(transport.exit_code().is_some() || transport.child().reaped);
+    // Closing waits for the killed shell for a while only, and leaves a slow
+    // one to a thread of its own (a busy macOS runner takes longer).
+    assert!(transport.reap_within(Duration::from_secs(20)), "a zombie");
   }
 
   #[test]

@@ -1,0 +1,12 @@
+# The WebAssembly column: the programs of `programs.rs`, run by wasmi. Its own
+# workspace, so that nothing here is a dependency of Otter.
+[workspace]
+
+[package]
+name = "bench-wasmi"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmi = "=2.0.6"

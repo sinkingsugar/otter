@@ -1,0 +1,37 @@
+@fn(Tree input: Int output: String params: {} {
+  = n
+  n | If({IsLess(1)} {"."} {
+    n | Math.Subtract(1) | Tree = half
+    n | ToString = label
+    [half label half] | String.Join
+  })
+})
+@fn(Walk input: Int output: Int params: {} {
+  = n
+  n | If({IsLess(1)} {1} {
+    n | ToString | Count = w
+    n | Math.Subtract(1) | Walk = a
+    n | Math.Subtract(1) | Walk = b
+    a | Math.Add(b) | Math.Add(w)
+  })
+})
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  12 | Tree | Count = t
+  15 | Walk | Math.Add(t) = result
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " result] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main {
+  Msg("Cold benchmark follows")
+  RunSingle
+  Msg("Warm benchmark follows")
+  RunSingle
+})
+
+@mesh(m)
+@schedule(m main)
+@run(m)

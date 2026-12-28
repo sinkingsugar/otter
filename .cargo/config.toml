@@ -5,5 +5,27 @@
 # in benchmarks and makes shipped speed a matter of luck. It costs about 5%
 # of binary size. Wasm and the ESP32 targets do not match this and are
 # unaffected (docs/runtime-performance-overview.md, lesson 7).
-[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))']
-rustflags = ["-C", "llvm-args=-align-all-nofallthru-blocks=4"]
+#
+# The two `tail-dup` limits let the compiler end every instruction of the
+# VM's loop with its own jump to the next one, instead of one jump they all
+# go through; without them it gives up on a loop with this many cases. An
+# arithmetic loop runs in 5.5 ms instead of 8.9 (i9-14900KF, 2026-12-27,
+# docs/runtime-recovery.md §7.2). A host that builds the crate elsewhere
+# gets the same code only with the same flags.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = [
+  "-C", "llvm-args=-align-all-nofallthru-blocks=4",
+  "-C", "llvm-args=-tail-dup-pred-size=4000",
+  "-C", "llvm-args=-tail-dup-succ-size=4000",
+]
+
+# 32 bytes on x86-64: the decoded-instruction cache of Intel's cores works in
+# 32-byte windows, and at 16 the same loop still ran 20 to 35 percent slower
+# from placement alone (fewer instructions, twice the front-end stalls;
+# 2026-12-27, i9-14900KF, docs/runtime-recovery.md).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = [
+  "-C", "llvm-args=-align-all-nofallthru-blocks=5",
+  "-C", "llvm-args=-tail-dup-pred-size=4000",
+  "-C", "llvm-args=-tail-dup-succ-size=4000",
+]

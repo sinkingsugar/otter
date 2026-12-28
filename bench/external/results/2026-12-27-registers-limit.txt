@@ -1,0 +1,22 @@
+3c01901d3ed9a4994085b9517e30ba6d5a71d503
+ 22:59:32 up 12:29,  0 users,  load average: 5.30, 9.61, 10.52
+program                         plain    limit  cost %      lua
+b1_fibonacci                   10.170   11.374    11.8   25.873
+b2_dict_ops                     3.398    4.557    34.1    2.293
+b3_string_ops                   0.184    0.210    14.1    0.560
+b3_string_ops_join              0.182    0.206    13.1      nan
+b4_structured_read_write        0.711    0.749     5.3    1.548
+b5_pure_conversions             0.368    0.411    11.8    1.295
+b6_pure_dict_access             0.189    0.192     1.6    0.395
+b7_pure_math                    5.513    5.536     0.4    8.677
+c1_calls                        3.490    3.617     3.6   12.427
+c2_mutual                       4.322    4.448     2.9   10.462
+c3_tak                          0.296    0.349    17.7    0.669
+c4_text_tree                    1.538    1.789    16.3    1.994
+c5_split_sum                    1.195    1.425    19.2    1.299
+h1_mutual                      17.138   17.698     3.3   41.884
+h2_floatfib                     1.051    1.214    15.5    2.366
+h3_deepsum                     14.284   13.967    -2.2   28.472
+h4_shallow                      1.762    1.775     0.8    9.041
+h5_record5                      0.251    0.256     2.2    0.293
+ 22:59:49 up 12:30,  0 users,  load average: 4.87, 9.31, 10.41

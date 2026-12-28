@@ -7,6 +7,9 @@
 //! frame. [`Mesh`] schedules instances on an iterative, directly resumable
 //! engine (`stackless`), the same on native, wasm and ESP-IDF.
 
+// Every unsafe block says what it relies on and what upholds it.
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod args;
 pub mod bench;
 pub mod catalog;
@@ -34,7 +37,13 @@ pub mod signature;
 pub mod stackless;
 pub mod types;
 pub mod var;
+mod vm;
 mod wait;
+
+/// A device, with some 150 KB of heap for everything: working buffers are
+/// not kept from one use to the next, and what stays is cut to size. Elsewhere
+/// both cost time and save nothing that counts.
+pub(crate) const SMALL: bool = cfg!(target_os = "espidf");
 pub mod wire_instance;
 
 pub use args::{Arg, Args};

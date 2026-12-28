@@ -135,6 +135,28 @@ The build layout follows the official
 [ESP-IDF Rust template](https://github.com/esp-rs/esp-idf-template/tree/master/cargo)
 and Rust's [ESP-IDF target documentation](https://doc.rust-lang.org/rustc/platform-support/esp-idf.html).
 
+## Memory of the register VM
+
+Free heap over the acceptance suites, in QEMU, release builds: with the engine before (`06a1999`, 2026-12-08) and with the register VM (`d754bfa`, 2026-12-28). "Before the last test" is what is left once all others ran, so it shows what stays; "least" is the lowest moment of the whole run.
+
+| Chip | Before the last test: old | new | Least: old | new | Main stack used: old | new |
+|---|---:|---:|---:|---:|---:|---:|
+| ESP32 | 143,012 | 143,240 | 6,628 | 6,292 | 115,424 | 116,480 |
+| ESP32-S3 | 238,048 | 238,052 | 102,412 | 102,028 | 115,640 | 116,520 |
+| ESP32-C3 | 174,656 | 174,804 | 38,716 | 38,172 | 112,848 | 113,584 |
+
+What the new engine asks of a device:
+
+- **A running instance takes some 90 bytes more** (of about 1.7 KB in the acceptance workload): each frame has one more slot of 32 bytes, for the VM.
+- **A flow that has run keeps its register code**, 28 bytes an instruction beside the composed one. A mesh keeps the code of the functions it calls on the flat stack, too. All of it goes with the wire or the mesh.
+- **Translating needs working memory** for one flow at a time, some 38 bytes for each of its instructions and 28 for each of its slots, freed after.
+- **The stack** is used 0.7 to 1.1 KB deeper.
+- **Flash.** The firmware with the acceptance suites grows by 11 to 12 %: 2,182,656 to 2,418,816 bytes on the ESP32, 2,204,080 to 2,440,064 on the S3, 2,175,312 to 2,436,288 on the C3, 59 % of the 4 MB partition. By the symbols of the ESP32's, two thirds of what they account for is the VM and the instructions it translates (130 KB), then tables (31 KB) and the new tests (21 KB).
+
+On ESP-IDF (`SMALL` in `otter-core`) nothing else stays: a translation's tables and the text buffer are not kept for the next use, the flat stack is given back past 32 slots, code is cut to size, and the lists that speed up composing are not made. Kept as on a desktop, these took 12 KB, and the suites ran out of memory on the classic ESP32. So did the lexer's list of tokens, reserved in one piece of 35 KB: in a heap that has been used for a while the size of the largest piece matters as much as the sum.
+
+The same tables can be had without a board or Espressif's tools in a rough form: `wasm32` lays values out in as many bytes, and an allocator that counts predicted these figures to within a few hundred bytes.
+
 ## M4 acceptance build
 
 CI builds with `--features acceptance`. The example build script derives a direct runner from `otter-core/tests/{prototype,metadata,host_contract,registry,trampoline}.rs` and `otter-lang/tests/lang.rs`, preserving test cfg attributes and using the default mesh. The regular smoke example remains available without this feature. Device tests omit panic-unwind-only behavior (ESP-IDF aborts on panic), native filesystem watching and host allocator instrumentation. Deep-call tests obey the device's default invocation limit of 32 and use a smaller over-limit source to fit the heap. The success marker is printed only after all enabled suites finish; a panic or missing marker fails QEMU.

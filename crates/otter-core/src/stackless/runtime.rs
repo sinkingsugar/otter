@@ -124,6 +124,30 @@ impl Mesh {
     &mut self.revisions.services
   }
 
+  /// Runs every function call on engine frames, as if none qualified for
+  /// the flat stack (docs/runtime-recovery.md §3): the reference its tests
+  /// compare with. Not a stable API.
+  #[doc(hidden)]
+  pub fn set_flat_calls(&self, on: bool) {
+    self.revisions.flat.off.set(!on);
+  }
+
+  /// Flows this thread runs for the first time from now on run their
+  /// instructions one by one, as composed (`vm::code::literal`): the
+  /// reference tests compare the usual code with; not a stable API.
+  #[doc(hidden)]
+  pub fn set_literal_code(on: bool) {
+    crate::vm::code::literal(on);
+  }
+
+  /// Outermost calls that ran on the flat stack, and that were refused and
+  /// ran on frames. Not a stable API.
+  #[doc(hidden)]
+  pub fn flat_calls(&self) -> (u64, u64) {
+    let flat = &self.revisions.flat;
+    (flat.entered.get(), flat.refused.get())
+  }
+
   /// Limit nested named invocations independently of the compose nesting limit.
   pub fn set_max_call_depth(&mut self, depth: usize) {
     self.max_call_depth = depth;
@@ -259,6 +283,7 @@ impl Mesh {
     }
     if added {
       self.table = Arc::new(self.prepared_functions.clone());
+      self.revisions.flat.set_table(self.table.clone());
     }
     Ok(wire)
   }
@@ -451,7 +476,7 @@ impl Mesh {
     crate::reload::reuse_unchanged(&self.revisions.functions, &mut functions);
     self.prepared_functions = functions.clone();
     self.table = Arc::new(functions.clone());
-    self.revisions.install(functions);
+    self.revisions.install(functions, self.table.clone());
     self.report = std::mem::take(&mut next.report);
     self.wires = std::mem::take(&mut next.wires);
     self.functions = std::mem::take(&mut next.functions);
@@ -795,7 +820,7 @@ impl Mesh {
       .instances
       .iter()
       .find(|i| i.id == id)
-      .map(|i| i.locals.as_slice())
+      .and_then(|i| Some(i.locals.split_last()?.1))
   }
 
   pub fn memory(&self, id: InstanceId) -> Option<InstanceMemory> {
@@ -966,7 +991,9 @@ fn step_with(
     // except the `Keep` slots (golden path §3.4).
     Ok(Ok(Step::Next(_) | Step::Return(_) | Step::Restart)) => {
       instance.iteration += 1;
-      for (slot, value) in instance.locals.iter_mut().enumerate() {
+      // All but the last, the VM's temporary: it leaves nothing there to release.
+      let locals = instance.wire.locals.len();
+      for (slot, value) in instance.locals[..locals].iter_mut().enumerate() {
         if !instance.wire.persistent(slot) {
           *value = Var::None;
         }

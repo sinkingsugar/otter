@@ -1,0 +1,26 @@
+@fn(Cost input: Int output: Int params: {} { Math.Mod(23) | Math.Add(2) })
+@fn(Refill input: Int output: Int params: {} { Math.Add(125) })
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  0 | Var(sum)
+  0 | Var(x)
+  {balance: 100 count: 0} | Var(s)
+  Repeat({
+    x | Cost = cost
+    s.balance | If({IsMore(cost)} {s.balance | Math.Subtract(cost)} {s.balance | Refill}) = balance
+    s.count | Math.Add(1) = count
+    {balance: balance count: count} | Update(s)
+    s.balance | Math.Add(sum) | Update(sum)
+    Math.Inc(x)
+  } times: 36500)
+  s.count | Math.Add(sum) | Update(sum)
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " sum] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main { RunSingle RunSingle })
+@mesh(m)
+@schedule(m main)
+@run(m)

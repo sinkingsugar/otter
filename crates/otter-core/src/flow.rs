@@ -14,9 +14,8 @@ pub struct CompiledFlow {
   pub(crate) code: Vec<crate::inline::Instruction>,
   pub output: Type,
   pub analysis: crate::signature::Analysis,
-  /// The code runs through one `inline::run` call with no engine help: no
-  /// node activates through its shard, no call site, no constructor
-  /// (`inline::leaf_code`). A composite runs such a child flow inside its
+  /// The code runs through one `vm::run` with no engine help: no node
+  /// activates through its shard, no call site (`inline::leaf_code`). A composite runs such a child flow inside its
   /// own step instead of entering a frame for it.
   pub(crate) leaf: bool,
   /// For every instruction, the node it stands for (an index into
@@ -32,6 +31,8 @@ pub struct CompiledFlow {
   /// only by a compose that locates a failure (`ComposeCache::locating`):
   /// `None` otherwise, so a flow costs nothing more for it.
   pub(crate) origins: Option<Box<Origins>>,
+  /// The code as the VM runs it on a frame, made when it first runs.
+  pub(crate) program: std::sync::OnceLock<Box<crate::vm::code::Framed>>,
 }
 
 /// Where each instruction of a flow comes from in its definition, to
@@ -145,10 +146,11 @@ impl CompiledFlow {
   /// node; the flow's own jumps to its end now reach it.
   pub(crate) fn discard_output(&mut self) {
     self.code.push(crate::inline::Instruction::new(
-      Some(crate::inline::InlineOp(crate::inline::Op::ConstDrop(
+      Some(crate::inline::InlineOp(crate::inline::Op::Const(
         crate::var::Var::None,
       ))),
       "",
+      crate::types::Type::any(),
       crate::types::Type::none(),
     ));
     self.pc_nodes.push(NO_NODE);
@@ -175,11 +177,31 @@ impl CompiledFlow {
 }
 
 impl CompiledFlow {
+  /// The flow's register code for a frame of `frame` slots, its temporary
+  /// included. A flow runs on frames of one size: its scope's.
+  pub(crate) fn program(&self, frame: usize) -> &crate::vm::code::Framed {
+    self
+      .program
+      .get_or_init(|| Box::new(crate::vm::code::Framed::new(self, frame)))
+  }
+
   /// The kind of instruction each top-level node compiled to (`"fallback"`
   /// for a node that runs through its shard). For tests that pin which
   /// builtin a shard lowers to; not a stable API.
   #[doc(hidden)]
   pub fn instruction_kinds(&self) -> Vec<&'static str> {
     self.code.iter().map(|i| i.op.name()).collect()
+  }
+
+  /// The shards that run through the engine, by name; not a stable API.
+  #[doc(hidden)]
+  pub fn fallbacks(&self) -> Vec<&'static str> {
+    self
+      .code
+      .iter()
+      .enumerate()
+      .filter(|(_, i)| matches!(i.op, crate::inline::Op::Fallback))
+      .map(|(pc, _)| self.nodes[self.node_at(pc)].name())
+      .collect()
   }
 }

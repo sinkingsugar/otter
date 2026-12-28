@@ -37,6 +37,17 @@ pub trait LeafShard: 'static {
     input: &Var,
   ) -> Result<Flow>;
 
+  /// `activate`, on an input nothing reads afterwards: it may be changed
+  /// into the output, or left as anything.
+  fn activate_owned(
+    compiled: &Self::Compiled,
+    state: &mut Self::State,
+    ctx: &mut impl LeafCtx,
+    input: &mut Var,
+  ) -> Result<Flow> {
+    Self::activate(compiled, state, ctx, input)
+  }
+
   fn cleanup(_compiled: &Self::Compiled, _state: &mut Self::State, _ctx: &mut CleanupCtx) {}
 }
 
@@ -106,7 +117,11 @@ impl<L: LeafShard> Shard for Leaf<L> {
   }
 
   fn inline(c: &Checked<L::Compiled>) -> Option<crate::inline::InlineOp> {
-    crate::inline::leaf::<L>(&c.inner, c.output)
+    crate::inline::leaf::<L>(&c.inner)
+  }
+
+  fn vm_leaf(c: &Checked<L::Compiled>) -> Option<crate::inline::LeafForm<'_>> {
+    crate::inline::LeafForm::of::<L>(&c.inner)
   }
 
   fn activate(
@@ -212,20 +227,40 @@ impl LeafShard for Keep {
   }
 }
 
-/// Assigns the input to an existing mutable variable.
+/// Assigns the input to an existing mutable variable, or to a key of the
+/// table it holds.
 pub struct Update;
 
+pub enum UpdateCode {
+  Whole(Binding),
+  /// A key of a fixed table, by its place in key order.
+  Slot(Binding, usize),
+  Key(Box<(Binding, Operand)>),
+}
+
 impl LeafShard for Update {
-  type Compiled = Binding;
-  no_state!(Binding);
+  type Compiled = UpdateCode;
+  no_state!(UpdateCode);
   const DESC: ShardDesc = UPDATE_DESC;
 
-  fn compose(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<Binding>> {
+  fn compose(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<UpdateCode>> {
     compose_update(args, ctx)
   }
 
-  fn activate(b: &Binding, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
-    ctx.set(*b, input.clone());
+  fn activate(code: &UpdateCode, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    let (binding, key) = match code {
+      UpdateCode::Whole(b) => {
+        ctx.set(*b, input.clone());
+        return Ok(Flow::Next(input.clone()));
+      }
+      UpdateCode::Slot(b, slot) => (*b, Var::Int(*slot as i64)),
+      UpdateCode::Key(at) => (at.0, at.1.get(ctx)),
+    };
+    let mut table = ctx.get(binding);
+    ctx.set(binding, Var::None);
+    let set = data::set_entry(&mut table, &key, input, ctx.meter());
+    ctx.set(binding, table);
+    set?;
     Ok(Flow::Next(input.clone()))
   }
 }

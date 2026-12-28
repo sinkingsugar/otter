@@ -1,0 +1,34 @@
+// Benchmark 7: Pure Math Operations (No Dict Access, No String Ops)
+// Tests tight loop of basic arithmetic: Add, Sub, Mul
+
+@wire(run-benchmark-single {
+  // Initialize accumulator
+  0 >= total
+
+  // Start timing
+  Time.Now >= start-time
+
+  // Pure math operations chain: 6-8 ops per iteration
+  ForRange(0 999999 {
+    = x
+    // Chain: x + 1 + 2 + 3 * 2 - 1 + 5 → accumulate
+    x | Add(1) | Add(2) | Add(3) | Mul(2) | Sub(1) | Add(5) | Add(total) > total
+  })
+
+  // Calculate elapsed time
+  Time.Now | Sub(start-time) = elapsed
+
+  // Output results
+  ["Time: " elapsed "s (total=" total ")"] | String.Format | Log
+})
+
+@wire(run-benchmark {
+  Msg("Cold benchmark follows")
+  Do(run-benchmark-single)
+  Msg("Warm benchmark follows")
+  Do(run-benchmark-single)
+})
+
+@mesh(main)
+@schedule(main run-benchmark)
+@run(main)
