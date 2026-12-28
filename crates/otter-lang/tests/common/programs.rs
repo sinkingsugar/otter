@@ -436,7 +436,11 @@ impl Body<'_> {
       18 => {
         let ty = self.rng.pick(&[Ty::Text, Ty::Ints]);
         let of = self.value(scope, ty);
-        self.bind(scope, Ty::Int, &format!("{of} | Count"));
+        let size = match ty == Ty::Text && !self.old && self.rng.chance(40) {
+          true => "String.ByteLength",
+          false => "Count",
+        };
+        self.bind(scope, Ty::Int, &format!("{of} | {size}"));
       }
       19 => {
         let texts = scope.mutable(Ty::Text);
@@ -657,7 +661,7 @@ impl Body<'_> {
         let by_turns = self.rng.chance(25);
         let (count, keys) = match by_turns {
           true => (120 + self.rng.below(100), 331),
-          false => (12 + self.rng.below(24), 37),
+          false => (12 + self.rng.below(60), 71),
         };
         let (step, offset) = (self.rng.pick(&[1, 7, keys - 1]), self.rng.below(40));
         let start = self.value(scope, Ty::Table);

@@ -4910,6 +4910,35 @@ parts | String.Join("+") = joined
   assert_eq!(d[0].code, "invalid-argument-value");
 }
 
+/// Bytes, not characters, of texts of every kind the runtime makes; in a
+/// flow, in a function that runs on the flat stack, and when composing.
+#[test]
+fn byte_length_counts_bytes() {
+  let v = root_value(
+    r#"
+@fn(Twice input: String output: Int params: {} { String.ByteLength | Math.Add(1) | Math.Multiply(2) })
+"" | String.ByteLength = empty
+"hello" | String.ByteLength = ascii
+"hé€😀" = wide
+wide | String.ByteLength = bytes
+wide | Count = characters
+"" | Var(grown)
+Repeat({ "é" | AppendTo(grown) } times: 40)
+grown | String.ByteLength = long
+{s: "né"} | Var(r)
+r.s | String.ByteLength = field
+[wide 7] | String.Format | String.ByteLength = made
+wide | Twice = called
+#("né" | String.ByteLength) = composed
+"né" | ToAny | ExpectString | String.ByteLength = narrowed
+[empty ascii bytes characters long field made called composed narrowed wide r.s]
+"#,
+  );
+  assert_eq!(v.to_string(), r#"[0 5 10 4 80 3 11 22 3 3 "hé€😀" "né"]"#);
+  let d = load_or_compose_errors("[1 2] | String.ByteLength");
+  assert_eq!(d[0].code, "input-type-mismatch");
+}
+
 /// Load or compose errors of a source that must not compile.
 fn load_or_compose_errors(text: &str) -> Vec<Diagnostic> {
   let report = check(text);

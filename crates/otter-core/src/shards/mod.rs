@@ -214,6 +214,7 @@ pub static CATALOG: &[&ShardType] = &[
   &text::IS_TABLE,
   &text::FAIL,
   &text::SORT,
+  &text::STRING_BYTE_LENGTH,
   &text::STRING_CODE_POINTS,
   &text::STRING_FROM_CODE_POINTS,
   &text::STRING_CLEAN_UTF8,

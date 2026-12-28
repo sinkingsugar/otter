@@ -656,6 +656,7 @@ static SAFE: &[(&ShardType, u32)] = {
     (&checks::EXPECT_FLOAT4_SEQ, 1),
     (&checks::ASSERT_IS, 1),
     (&checks::ASSERT_IS_NOT, 1),
+    (&text::STRING_BYTE_LENGTH, 1),
     (&text::STRING_CODE_POINTS, 1),
     (&text::STRING_FROM_CODE_POINTS, 1),
     (&text::STRING_CLEAN_UTF8, 1),

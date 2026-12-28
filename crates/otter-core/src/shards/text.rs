@@ -7,13 +7,15 @@
 //! (`IsInt`, `IsFloat`, `IsBool`, `IsString`, `IsBytes`, `IsSeq`,
 //! `IsTable`), `Fail` and `Sort`, then `String.CodePoints`,
 //! `String.FromCodePoints`, `String.CleanUTF8`, `HexToBytes`,
-//! `BytesToInts`, `IntsToBytes`, `String.PadStart` and `String.PadEnd`.
+//! `BytesToInts`, `IntsToBytes`, `String.PadStart`, `String.PadEnd` and
+//! `String.ByteLength`.
 //! All leaf shards. The first group does not run at compose time (not on
 //! the audited list in `compose_time.rs`, its work not charged to the
 //! meter); the second does, charged by size.
 //!
 //! Strings are measured in characters, as `Count` does: `Slice` on a
-//! string takes characters, never a part of one.
+//! string takes characters, never a part of one. `String.ByteLength` alone
+//! counts bytes.
 
 use std::sync::Arc;
 
@@ -53,6 +55,7 @@ pub static IS_SEQ: ShardType = leaf_type::<Pure<IsType<IsSeqK>>>();
 pub static IS_TABLE: ShardType = leaf_type::<Pure<IsType<IsTableK>>>();
 pub static FAIL: ShardType = leaf_type::<Fail>();
 pub static SORT: ShardType = leaf_type::<Sort>();
+pub static STRING_BYTE_LENGTH: ShardType = leaf_type::<Pure<ByteLengthOp>>();
 pub static STRING_CODE_POINTS: ShardType = leaf_type::<Pure<CodePointsOp>>();
 pub static STRING_FROM_CODE_POINTS: ShardType = leaf_type::<Pure<FromCodePointsOp>>();
 pub static STRING_CLEAN_UTF8: ShardType = leaf_type::<Pure<CleanUtf8Op>>();
@@ -1279,6 +1282,28 @@ fn int_seq(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
 /// A sequence of `len` elements is about to be allocated.
 fn allocate_seq(meter: &Meter, len: usize) -> Result<()> {
   meter.allocate(len.saturating_mul(std::mem::size_of::<Var>()))
+}
+
+pub struct ByteLengthOp;
+impl PureOp for ByteLengthOp {
+  const DESC: ShardDesc = pure_desc(
+    "String.ByteLength",
+    crate::shard_doc!("Outputs how many bytes a string takes as UTF-8, without reading it."),
+    crate::shard_doc!(
+      "The size as stored or sent, known at once however long the string is. `Count` counts characters, which it has to read: `\"hé\"` has 2 characters and 3 bytes, and only for ASCII text are the two the same."
+    ),
+    InputDesc::Types(STRING),
+    OutputDesc::Fixed(TypeName::Int),
+  );
+  fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
+    one_of(input, STRING, Type::int())
+  }
+  fn apply(input: &Var) -> Result<Var> {
+    let text = input
+      .as_str()
+      .ok_or_else(|| fail("String.ByteLength", "input is not a string"))?;
+    Ok(Var::Int(text.len() as i64))
+  }
 }
 
 pub struct CodePointsOp;

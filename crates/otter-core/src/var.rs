@@ -586,10 +586,11 @@ struct Entries {
   by_turns: AtomicBool,
 }
 
-/// Up to this many keys a table has no index. Measured with 4 to 32: a key is
-/// found as fast either way, and a table of 10 to 16 is made 5 to 8 % faster
-/// without one.
-const INDEXED: usize = 16;
+/// Up to this many keys a table has no index. Measured with 4 to 64: a key is
+/// found about as fast either way, and one ordered read of a table of 20 to 48
+/// keys costs less than what the index saved while they were added. With 64 a
+/// table of 100 keys is made 5 % slower than with 16.
+const INDEXED: usize = 48;
 
 /// Moving this many entries to add one costs no more than an index and an
 /// order beside it.
@@ -908,10 +909,13 @@ fn alike(a: &str, b: &str) -> usize {
   same + rest.take_while(|(a, b)| a == b).count()
 }
 
+/// In a list at least this long the ends are looked at first.
+const ENDS: usize = 16;
+
 /// [`search`] for a key to be added: it often goes at one of the ends, and
 /// what it starts with as both ends do, all between them do too.
 fn search_to_add(list: &[Entry], key: &str) -> std::result::Result<usize, usize> {
-  let ([(first, _), .., (last, _)], INDEXED..) = (list, list.len()) else {
+  let ([(first, _), .., (last, _)], ENDS..) = (list, list.len()) else {
     return search(list, key);
   };
   if **last < *key {
