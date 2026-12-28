@@ -1,5 +1,7 @@
 # Stackless Scheduler Experiment
 
+> **History.** The experiment that chose the engine. Its stackful half was deleted in October 2026; its times are of that month. The runtime as it is now: [architecture.md](architecture.md). Current times: [benchmarks.md](benchmarks.md).
+
 **Status:** Experiment complete (2026-10-04), including matched comparisons with 1.x (C++).
 
 **Outcome (2026-10-07):** the stackful scheduler was deleted after the golden path M4 gate passed ([golden-path.md §6.4](golden-path.md#64-gate-for-deleting-stackful)); the direct-resume engine described in the M4 follow-up at the end is the only scheduler. The decision paragraph, the shard-API discussion and the measurements below are kept as the historical record of why.

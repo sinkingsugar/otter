@@ -105,6 +105,7 @@ Runtime argument values never enter compose cache keys; their types do.
 | `value = x` | immutable bind | `x` visible already |
 | `value \| Var(x)` | declare mutable | `x` visible already |
 | `value \| Update(x)` | assign | `x` missing (`unknown-variable` with did-you-mean) or immutable (`immutable-binding`) |
+| `value \| Update(t key)` | set an entry of a table | `t` missing, immutable or not a table; a fixed table without that literal key |
 | `value \| Push(xs)` | append | `xs` missing, immutable or not a sequence |
 | `Keep(x 0)` | persistent slot | outside a stateful owner, or not top level |
 | `Match([...] default: {...})` | match | not exhaustive and no `default:` (`non-exhaustive-match`) |

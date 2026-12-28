@@ -1,5 +1,7 @@
 # Release VM assembly comparison
 
+> **History.** This compares machine code of the accumulator VM of October 2026 (`inline::run`), which the register VM replaced on 2026-12-27. The runtime as it is now: [architecture.md](architecture.md). Current times: [benchmarks.md](benchmarks.md).
+
 Inspected 2026-10-05, using the actual binaries from the
 [compose-cleanup benchmark](vm-execution-benchmarks.md#compose-time-scratch-release-selection).
 1.x is the existing GCC release build at `37597927e`; 2.0 is Rust 1.98.1 default

@@ -1,5 +1,7 @@
 # Spec: Runtime and Values for Shards 2.0 Functions
 
+> **History.** A proposal of October 2026, before the golden path. The runtime as it is now: [architecture.md](architecture.md). Current times: [benchmarks.md](benchmarks.md).
+
 > **Superseded by [golden-path.md](golden-path.md)** (2026-10-06). Kept as background for the reasoning; where they differ, the golden path wins.
 
 **Status:** proposal, 2026-10-06. One of two specs written after the design review in chat; the companion spec covers the language and semantics (signatures, scope rules, `@fn`, syntax). This one covers what the runtime and the value model must do for that language to hold. Compatibility with 1.x is not a goal.

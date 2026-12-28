@@ -907,6 +907,28 @@ fn cli_sandbox_flags_ratchet_and_tool_confinement() {
   let _ = std::fs::remove_dir_all(&base);
 }
 
+/// What the README shows is what is in the files it names, and does what it
+/// says.
+#[test]
+fn the_readme_tells_the_truth() {
+  let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+  let read = |file: &str| std::fs::read_to_string(format!("{root}/{file}")).unwrap();
+  let readme = read("README.md");
+  assert!(readme.contains(&read("examples/quotes.otr")));
+  let embed = readme.split("```rust\n").nth(1).unwrap();
+  let embed = embed.split("```").next().unwrap();
+  assert!(read("crates/otter-lang/examples/embed.rs").contains(embed));
+  let (code, out, err) = otter(&["run", &format!("{root}/examples/quotes.otr")]);
+  assert_eq!(code, 0, "{err}");
+  assert!(format!("{out}{err}").contains("Total: 3260"), "{out}{err}");
+  let typo = read("examples/quotes.otr").replace("line.units)", "line.unit)");
+  let (code, out, err) = otter(&["check", &script("quotes.otr", &typo)]);
+  assert_eq!(code, 1);
+  let shown = readme.split("quotes.otr:7:24: ").nth(1).unwrap();
+  let shown = shown.split("```").next().unwrap();
+  assert!(format!("{out}{err}").contains(shown), "{out}{err}");
+}
+
 /// The public benchmark's programs compile, and each has its counterparts.
 #[test]
 fn the_benchmark_programs_compile() {

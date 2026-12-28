@@ -1,5 +1,7 @@
 # VM execution: 1.x against 2.0
 
+> **History.** These are measurements of the accumulator VM of October 2026, which the register VM replaced on 2026-12-27. The harness (`bench/vm-execution`) is in use. The runtime as it is now: [architecture.md](architecture.md). Current times: [benchmarks.md](benchmarks.md).
+
 Measured locally on 2026-10-05. This answers a different question from the
 [scheduler benchmarks](stackless-experiment.md): how much does executing a
 long chain of already-composed shards cost, with no suspension or scheduling

@@ -6,7 +6,7 @@ Status: 2026-10-11. The instruction and allocation gate (§2) and the wall-clock
 
 Runtime speed is not gated today. What CI checks:
 
-- **hot-asm** (macOS job): fails on any change to the disassembly of `inline::run` and the engine step. Exact, but it only sees the shape of those two functions.
+- **hot-asm** (macOS job): fails on any change to the disassembly of the VM's loop (`vm::execute`; `inline::run` before December 2026) and the engine step. Exact, but it only sees the shape of those two functions.
 - **Compose costs** (`bench_compose --check`, [bench/compose/README.md](../bench/compose/README.md)): allocation counts against `bench/compose/baseline.txt`, plus shared/flat time ratios. Compose only.
 - `bench_tables`, `bench_instances` and `bench_depth` run in the `bench` job but assert only correctness (iteration and resume counts), not time.
 

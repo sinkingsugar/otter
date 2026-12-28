@@ -1,5 +1,7 @@
 # Runtime performance and optimization headroom
 
+> **History.** Most of this measures and explains engines that are gone: the accumulator VM and its two tiers were replaced by the register VM on 2026-12-27 (lesson 10). The lessons about code placement and spills still hold. The runtime as it is now: [architecture.md](architecture.md). Current times: [benchmarks.md](benchmarks.md).
+
 Measured 2026-10-05, runtime implementation `f3f46e0`, checkout `bbabad1`.
 All native binaries are release builds. This refresh covers the existing CPU VM,
 instance/tick, nested-resume, simulated async and local HTTP benchmarks. It does
@@ -313,6 +315,22 @@ experiment and full VM rerun:
    5 percent faster, the VM suite unchanged against `34fddd7`. CI's
    `hot-asm` job now fails on any change to these summaries, so growth is a
    decision recorded in a commit, not a side effect.
+10. **Register code, made when a flow first runs (2026-12-27).** `vm/`
+   replaced the accumulator loop of lessons 6 and 9, which stay for what
+   they teach. The measurements that chose it, and what each step gave,
+   are in [runtime-recovery.md](runtime-recovery.md) §7. In short:
+   - The translator (`vm::code`) knows where the accumulator's value is at
+     every instruction, so loads and saves disappear and an operation
+     writes where its result belongs. On the gate's workloads that is most
+     of the difference (`foreach-sum` 55,765 instructions to 24,900).
+   - Every instruction ends in its own jump to the next (`-tail-dup-*` in
+     `.cargo/config.toml`): 8.9 ms to 5.5 on an arithmetic loop. LLVM does
+     this only when told to for a loop with this many cases.
+   - A slot just written as a tag and a number must be read back the same
+     way: as 16 bytes it waits for both writes (`copy_plain`).
+   - `Arc::get_mut` takes a lock for weak references. Table storage, which
+     has none, is checked with one load (`var::sole`): three record updates
+     went from 47 ns to 18.
 9. **Two tiers: `inline::run` holds only the hot tier's fast cases
    (2026-10-11).** Adding an object variant to `Var` grew `run` by 76
    instructions (84 on aarch64) without changing what any workload

@@ -1,79 +1,142 @@
 # Otter
 
-Otter is a programming language and its Rust implementation: the runtime, the frontend and the `otter` command. It succeeds [Shards](https://github.com/fragcolor-xyz/shards) 1.x, and a program is still a pipeline of shards. Script files are `.otr` (preferred for new files), `.otter` or `.shs` (still accepted). The project was renamed from shards2 on 2026-10-11, and the language from Shards to Otter on 2026-10-17; older records and benchmark results use the old names.
+Otter is a small language for the part of a program that changes often: game and app logic, automations, tools an agent writes and a host runs. A script is a pipeline of building blocks (*shards*). It is compiled and type-checked before anything runs, and it runs inside a Rust program or from the command line.
 
-**Status:** core prototype and language frontend working (2026-10-07): the compiled/state split on one directly resumable (stackless) engine, real async I/O (`Http.Get`), a hand-written frontend with `check --json`, hot reload, wasm (WASI) and ESP32 (QEMU) builds. Functions (`@fn`, golden path M5) and recursion (M7) are in, with private frames and state-preserving reload of edited bodies; values are 32 bytes with f32 vectors and struct tables (M6). Compose-time evaluation and flow parameters (M8, M9) followed. **Next:** the priorities in [`docs/host-requirements.md`](docs/host-requirements.md) §7. Current status is in `docs/current-state.md`.
+```otter
+// The fields of `line` are checked when the script is compiled, not when a
+// customer's order comes in: `line.unit` would not compile.
+@fn(Price input: {item: String units: Int} output: Int params: {} {
+  = line
+  line.item
+  | Match(["pen" {120} "book" {1450}] default: {0})
+  | Math.Multiply(line.units)
+})
 
-## Starting work
+// A wire is a program of its own. While one waits, the others go on.
+@wire(quote {
+  Pause(0.2)
+  Price
+})
 
-Start with [AGENTS.md](AGENTS.md) for working rules and [docs/current-state.md](docs/current-state.md) for settled decisions, review status and the next step. These are the entry points for a fresh session launched from this directory.
+{item: "pen" units: 3} | Spawn(quote) = pens
+{item: "book" units: 2} | Spawn(quote) = books
 
-## Why a new implementation
+Wait(pens) | ExpectInt = a
+Wait(books) | ExpectInt = b
+["Total: " (a | Math.Add(b))] | String.Format | Log
+```
 
-In Shards 1.x, each shard instance holds its parameters, its compose output and its runtime state together. Running the same wire N times (spawned entities, server connections, `Expand` items) rebuilds and recomposes everything N times. 2.0 compiles a wire once into a shared, immutable artifact, and each instance owns only a small runtime state. Changing that shard contract is deep enough to justify a new core rather than migrating 1.x in place.
+This is [`examples/quotes.otr`](examples/quotes.otr). It prints `Total: 3260` after 0.2 seconds, not 0.4: both quotes wait at once.
 
-C++ libraries are still used, but called from Rust; in 1.x, C++ is the host.
+## Try it
+
+You need [Rust](https://rustup.rs); the right toolchain is fetched on the first build. There are no binary releases yet.
+
+```sh
+git clone https://github.com/sinkingsugar/otter && cd otter
+cargo install --path crates/otter-cli   # the `otter` command
+
+otter run examples/quotes.otr
+otter check examples/quotes.otr         # compile only; --json for tools
+otter watch examples/quotes.otr         # run, and take edits while it runs
+otter search text                       # find a shard
+otter describe String.Split             # and what it takes, as JSON
+```
+
+A mistake is found before the script starts, and says where:
+
+```text
+quotes.otr:7:24: compose error: {item: String units: Int} has no key `unit` (keys: item, units) [unknown-key]
+  7 |   | Math.Multiply(line.unit)
+    |                        ^
+  did you mean: units
+```
+
+## Put it in a program
+
+The crates are not on crates.io; depend on them by git or path.
+
+```toml
+[dependencies]
+otter-core = { git = "https://github.com/sinkingsugar/otter" }
+otter-lang = { git = "https://github.com/sinkingsugar/otter" }
+```
+
+```rust
+  // What a script may use is what the host puts in the catalog.
+  let catalog = Catalog::new(&[shards::CATALOG]).expect("no shard is there twice");
+  let script = Source::new("greet.otr", r#"["Hello, " @name] | String.Join | Log"#);
+  let given = [("name".into(), "Ada".into())].into();
+  match Program::load(script, &catalog, &given) {
+    Ok(program) => {
+      let report = program.run().expect("starts");
+      assert!(report.succeeded());
+    }
+```
+
+The whole file is [`crates/otter-lang/examples/embed.rs`](crates/otter-lang/examples/embed.rs). [Embedding Otter](docs/embedding.md) shows how to add shards of your own, keep a session warm while its script is edited, offer scripts as tools to an agent, and limit what a run may spend. Copy the compiler flags of [`.cargo/config.toml`](.cargo/config.toml) into your workspace: Cargo does not pass them on, and the times below are with them ([what they give](docs/embedding.md#8-moving-to-the-register-vm-december-2026)).
+
+## What is particular about it
+
+- **Compiled as a whole, once.** Types, record fields, unknown names and missing cases are errors before the first shard runs. One compiled wire is shared by all its instances; an instance is only its own state.
+- **Waiting is part of the language.** `Pause`, `Wait`, an HTTP request: a wire that waits gives way to the others, on one thread, without callbacks or `async`. The host drives it tick by tick, or lets it run.
+- **No code is generated at run time.** Scripts become compact instructions for an interpreter, so Otter can run where making executable memory is not allowed. CI runs its tests on Linux and macOS, on WebAssembly (WASI), and on three ESP32 chips in an emulator.
+- **Records are values.** Changing a record never changes it under another name. It is changed in place when nothing else holds it.
+- **Edits keep state.** A running session takes a new version of a function at its next call; loops, counters and waits elsewhere stay.
+- **Hosts can bound a run**: work, call depth, time, cancellation, and which files it may see.
+
+## How fast
+
+Milliseconds, warm, on one x86-64 core; less is better. These are interpreters, LuaJIT with its compiler off (`-joff`).
+
+<!-- short -->
+<!-- end short -->
+
+[All programs, the conditions and the losses](docs/benchmarks.md) are on their own page, native LuaJIT among them. [The programs and the runner](bench/external/README.md) are in the repository, so you can measure them on your machine. These are small programs and say little about an application.
+
+## Not there yet
+
+- **Strangers' source.** A run can be bounded; compiling cannot yet. A source of a few kilobytes can be written that takes seconds and gigabytes to compile. Do not compile source from people you do not trust.
+- **The size of values** a run makes is not limited, only its work.
+- **A wait does not survive the process.** It cannot be saved and taken up later.
+- No releases, no stable interface yet, no debugger or editor plug-in.
+
+[What comes next](docs/current-state.md#what-comes-next) lists the open points with their reasons.
 
 ## Documents
 
-- [`docs/golden-path.md`](docs/golden-path.md): the executable contract for functions, scope and the stackless engine (M0-M7).
-    28	- [`docs/shard-metadata-and-compose.md`](docs/shard-metadata-and-compose.md): shared descriptions, catalog, argument decoding, and diagnostics; implemented for the full core catalog and `Http.Get`.
+| | |
+|---|---|
+| [Architecture](docs/architecture.md) | from source to running code, and how it is checked |
+| [Embedding](docs/embedding.md) | hosts, their shards, sessions, tools, limits |
+| [Benchmarks](docs/benchmarks.md) | all rows, conditions, limits |
+| [Functions and scope](docs/golden-path.md) | the contract of the language's core |
+| [Compile-time code](docs/metaprogramming.md) | `#( )`, `@if`, flow parameters |
+| [Values and types](docs/values-and-types.md) | what a value is, what a type admits |
+| [ESP32](docs/esp32.md) | the firmware example |
+| [Current state](docs/current-state.md) | what is done, decided, and open |
 
-- [`docs/shards-2-compose-split.md`](docs/shards-2-compose-split.md): the core design, the 1.x audit behind it, what carries over from 1.x, and the validation plan.
-- [`docs/prototype-shard-contract.md`](docs/prototype-shard-contract.md): the shard contract the prototype implements.
-- [`docs/stackless-experiment.md`](docs/stackless-experiment.md): the scheduler experiment and decision (historical: the stackful scheduler was deleted after golden path M4), shared shard APIs (`LeafShard`, `AsyncShard`), real I/O, and matched benchmarks against 1.x.
-- [`docs/values-and-types.md`](docs/values-and-types.md): tables, float vectors and type sets for the frontend slice.
-- [`docs/embedding.md`](docs/embedding.md): embedding Otter in a Rust host and writing host shards.
-- [`docs/surface-syntax-review.md`](docs/surface-syntax-review.md): the 1.x grammar reviewed for agent authoring, and the proposed parser decisions.
-- [`docs/ai-first-roadmap.md`](docs/ai-first-roadmap.md): the overall strategy (reference copy; canonical in the 1.x repo).
+Working on Otter itself, with or without an agent, starts at [AGENTS.md](AGENTS.md).
 
-## Results so far
+## The crates
 
-Matched prototype benchmarks against 1.x (instance creation, memory per instance, steady state, resume depth, HTTP concurrency) are in `docs/stackless-experiment.md` and `docs/shards-2-compose-split.md` §5, with their limits. They support the instance-sharing design; they are not full-application performance claims.
+| Crate | |
+|---|---|
+| `otter-core` | the runtime: composing, the VM, the scheduler, the core shards |
+| `otter-lang` | the language: parser, `check`, `run`, sessions, tools |
+| `otter-cli` | the `otter` command |
+| `otter-io` | HTTP and files, on Tokio; native only |
+| `otter-text` | regular expressions, hashes, UUIDs |
+| `otter-sqlite` | read-only SQLite queries; native only |
+| `otter-shell` | processes and terminal sessions, sandboxed on request; native only |
 
-The [runtime performance overview](docs/runtime-performance-overview.md) covers the latest release measurements and optimization headroom. Compose-selected builtin execution brings hot arithmetic chains near 1.x parity; some collection operations remain roughly 3–4× slower. The engine scales flat with instance count, and since golden path M4 resuming a suspended leaf costs the same at any nesting depth. The [VM execution report](docs/vm-execution-benchmarks.md) retains the full before/after measurements.
-
-```sh
-cargo test --workspace                                                        # acceptance tests
-cargo run --release -p otter-core --example bench_instances -- 1000          # instance benchmark
-cargo run --release -p otter-core --example bench_depth                      # resume cost vs depth
-cargo run --release -p otter-core --example bench_async                      # polling vs notification
-bench/shards-1x/run.sh path/to/1.x/shards                                     # the same benchmarks on 1.x
-bench/http-concurrency/run.sh path/to/1.x/shards                              # HTTP concurrency, 1.x vs 2.0
-```
-
-## Crates
-
-- `crates/otter-core`: the runtime core: compose, the scheduler (`stackless/`: frame arena, engine, mesh), lifecycle helpers, and the prototype shards (`LeafShard`/`AsyncShard` implementations, plus control flow).
-- `crates/otter-io`: I/O shards (`Http.Get`) on a shared Tokio runtime, following 1.x's HTTP module. Native only; TLS via the `rustls-ring` or `native-tls` feature.
-- `crates/otter-text`: text shards that need third-party crates: regular expressions (`Regex.Match`, `Regex.Search`, `Regex.Replace`, on the Rust `regex` engine), hashes (`Hash.Sha2-256`, `Hash.Sha1`, `Hash.Md5`, `Hash.Blake2-128`/`-256`, `Hash.Blake3`, `Hash.XXH3-64`/`-128`), `UUID` and `NanoID`. Native and wasm.
-- `crates/otter-sqlite`: SQLite shards: `Db.Query`, read-only queries of existing databases (WAL and FTS5 included), with pooled read-only connections and paths through the host's `FsAccess`. Native only (desktop and iOS); bundled SQLite.
-- `crates/otter-shell`: one-shot process execution (`Process.Run`, `Process.Shell`, `Process.Env`, `Process.Cwd`, `Process.Which`) on `tokio::process` and persistent interactive PTY shell sessions (`Shell.Open`, `Shell.Exec`, `Shell.Send`, `Shell.WaitFor`, `Shell.Read`, `Shell.Write`, `Shell.Resize`, `Shell.IsAlive`, `Shell.Close`, object `Shell.Session`) on `portable-pty` (behind the default `pty` feature). Native only; kept separate from `otter-io` so sandboxed hosts do not implicitly grant command execution.
-- `crates/otter-lang`: the language frontend: parser, lowering to wire definitions with a source map, `check`/`run`, and host-driven `Session` execution with state-preserving reload of edited functions.
-- `crates/otter-cli`: the `otter` command: `cargo run -p otter-cli -- check --json file.otr`, `run`, `watch`, `describe`, `search`, `tool`. File watching and warm host sessions are covered in [the embedding guide](docs/embedding.md#5-warm-sessions-and-hot-reload), tools a host loads and calls in [its §6](docs/embedding.md#6-tools).
-
-## Development
-
-ESP32, ESP32-S3 and ESP32-C3 firmware builds use ESP-IDF and the stackless
-runtime. See [the ESP32 build guide](docs/esp32.md) for the example, toolchains,
-CI artifacts and hardware-validation limits.
+Otter succeeds [Shards](https://github.com/fragcolor-xyz/shards) 1.x. `.shs` files are still read, and 1.x's designs are in `docs/` where they explain a choice.
 
 ```sh
-cargo check --workspace
 cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
-
-The toolchain is pinned in `rust-toolchain.toml`.
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are taken under both, without further terms.
