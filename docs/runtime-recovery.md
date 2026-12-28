@@ -349,6 +349,8 @@ Miri, under Stacked and Tree Borrows: the `var::` and `vm::` tests, the flat tes
 
 One test failed once: `write_after_a_finished_interactive_command_is_not_taken_for_it` of `otter-shell`, a crate this branch does not touch, on a busy machine. 60 runs each of that suite at 06a1999 and here did not repeat it, but another test of it that depends on timing, `write_waits_for_a_command_in_progress`, failed in two of them there and in four here.
 
+**Baselines: accepted.** On 2026-12-28 the maintainer accepted, with the measured numbers, the four rises against 06a1999 that commit 9ea59a3 takes into the baselines: `reload` +139 bytes (+0.21 %, both targets); `service/lookup` on aarch64, 2,161 to 2,191 instructions (+1.39 %); in hot-asm the main loop, 2,267 instructions where `run` was 765; and the engine's step, 1,204 to 1,208, with 5 stack loads fewer and 11 stores more. It covers these four only; what the VM costs an ESP32 in flash ([esp32.md](esp32.md#memory-of-the-register-vm)) is a question of its own, still open.
+
 **On the ESP32** the acceptance suites ran out of memory on the classic chip, in CI: buffers kept for the next use, which are nothing on a desktop, and one large reservation. Mended without a change to other targets; figures in [esp32.md](esp32.md#memory-of-the-register-vm).
 
 **A finding:** on aarch64 the loop has one jump that all instructions share, in spite of the `tail-dup` flags; on x86-64 it has 187. Seen with `scripts/hot-asm.py` on a cross build. The instruction counts are right for both, and the times in these documents are for x86-64.

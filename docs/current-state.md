@@ -159,7 +159,7 @@ Everything known to be open stands here once, with its reason. The first is wher
 
 **Checks**
 
-10. **Baselines.** The exact gates in CI fail until they are refreshed ([runtime-recovery.md §8.6](runtime-recovery.md#86-before-landing) has the rises, which need the maintainer's word).
+10. **Gates.** The baselines are refreshed (9ea59a3), and the maintainer accepted the four rises in them ([runtime-recovery.md §8.6](runtime-recovery.md#86-before-landing)). Both `instructions` jobs pass with them; `hot-asm` and the macOS suite have not run since, for want of a runner. Open: the firmware's growth in flash on the ESP32 ([esp32.md](esp32.md#memory-of-the-register-vm)), which needs the maintainer's word.
 11. **An independent reading of the whole** has not been done; [the one finding of the first review](../.agent-handoffs/verifications/2026-12-28-69d0004-astra-b78d.md) is verified.
 12. **Two tests depend on timing.** `watch_reloads_atomic_saves_and_keeps_running_after_rejected_edits` (`otter-cli`) sometimes times out in CI, and `otter-shell`'s session tests fail in a few of a hundred runs on a busy machine. Both did so before the register VM.
 13. **Follow-ups of the reviews of 2026-10-10:** evaluate an `@const` once rather than at every read; `check --limits esp32`; count traversal size in a cached result's usage; meter `Take` with a string key; include frame memory in the device's heap bound.
