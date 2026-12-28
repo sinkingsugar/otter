@@ -160,7 +160,7 @@ Everything known to be open stands here once, with its reason. The first is wher
 **Checks**
 
 10. **Baselines.** The exact gates in CI fail until they are refreshed ([runtime-recovery.md §8.6](runtime-recovery.md#86-before-landing) has the rises, which need the maintainer's word).
-11. **The fix of [review 2026-12-28-9220729](../.agent-handoffs/reviews/2026-12-28-9220729-astra-vpv5.md)** is not verified by another reader yet. Its own tests, planted faults, the generated programs and Miri pass.
+11. **An independent reading of the whole** has not been done; [the one finding of the first review](../.agent-handoffs/verifications/2026-12-28-69d0004-astra-b78d.md) is verified.
 12. **Two tests depend on timing.** `watch_reloads_atomic_saves_and_keeps_running_after_rejected_edits` (`otter-cli`) sometimes times out in CI, and `otter-shell`'s session tests fail in a few of a hundred runs on a busy machine. Both did so before the register VM.
 13. **Follow-ups of the reviews of 2026-10-10:** evaluate an `@const` once rather than at every read; `check --limits esp32`; count traversal size in a cached result's usage; meter `Take` with a string key; include frame memory in the device's heap bound.
 
@@ -173,7 +173,7 @@ Everything known to be open stands here once, with its reason. The first is wher
 
 ## Verified
 
-**Register VM (2026-12-28, `67b5f65`):** local, Linux x86-64: see [runtime-recovery.md §8.6](runtime-recovery.md#86-before-landing). Only CI can tell: macOS (tests, hot-asm, `perf-ab`), iOS builds of `otter-sqlite`, the firmware's link, size and QEMU run on three chips, and instruction counts with its Valgrind and C library. `otter-core` and `otter-lang` type-check here for `riscv32imc-esp-espidf`, iOS, Windows and `wasm32-unknown-unknown`, and the firmware's lockfile is current.
+**Register VM (2026-12-28, `67b5f65`):** local, Linux x86-64: see [runtime-recovery.md §8.6](runtime-recovery.md#86-before-landing). Only CI can tell, and passes: macOS tests, iOS builds of `otter-sqlite`, the firmware's QEMU run on three chips (passes, [esp32.md](esp32.md#memory-of-the-register-vm)), and instruction counts with its Valgrind and C library. `otter-core` and `otter-lang` type-check here for `riscv32imc-esp-espidf`, iOS, Windows and `wasm32-unknown-unknown`, and the firmware's lockfile is current.
 
 **M5/M7 authoring rerun at `d24e6e5`:** the [recorded comparison](../bench/authoring/results/2026-10-07-haiku-functions/README.md) contains actual Haiku calls, three trials per task on both current and pre-M2 snapshots, all replies and compiler/runtime feedback, reference and binary hashes, a reproducible summary, and manual inspection of the new tasks. Artifact checks confirm complete, unique trials and agreement between CSV and transcript outcomes. This completes the requested rerun, not a claim that every generated program passed or that the broader milestone reviews are closed.
 
