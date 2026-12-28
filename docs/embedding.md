@@ -472,7 +472,7 @@ Copy `[target.…] rustflags` from this repository's `.cargo/config.toml` into y
 - `align-all-nofallthru-blocks` puts jump targets on fixed boundaries. Without it a change anywhere in the program can move the VM's loop and its speed.
 - `tail-dup-pred-size` and `tail-dup-succ-size` let LLVM end every instruction of the loop with its own jump, on x86-64. Without them the runtime chooses a loop of another shape by itself.
 
-A build without them is as correct, and the release build of `otter-core` prints a warning. How much slower it is, row by row, is the second column of [benchmarks.md](benchmarks.md#all-programs): mostly a few percent, and up to a third on some. They apply to your whole program, which gets some 5 % larger.
+A build without them is as correct, and the release build of `otter-core` prints a warning. How much slower it is, row by row, is the second column of [benchmarks.md](benchmarks.md#all-programs): mostly a few percent, and up to 40 % on some. They apply to your whole program, which gets some 5 % larger.
 
 ### Not promised yet
 

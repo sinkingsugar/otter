@@ -177,7 +177,8 @@ def table(d, names, labels):
       continue
     ahead = [l for l in labels if l in NAMES and l not in ("otter", "plain", "luajit") and row[l] and row[l] * 1.03 < row["otter"]]
     ahead.sort(key=lambda l: row[l])
-    told = ", ".join(f"{NAMES[l]} {row['otter'] / row[l]:.1f}×" for l in ahead)
+    times = lambda x: f"{x:.2f}×" if x < 1.1 else f"{x:.1f}×"
+    told = ", ".join(f"{NAMES[l]} {times(row['otter'] / row[l])}" for l in ahead)
     lines.append(f"| {TITLES[n]} | " + " | ".join(text(row[l]) for l in labels) + f" | {told} |")
   return "\n".join(lines)
 
@@ -207,7 +208,8 @@ def publish(path):
   said = (f"Commit `{d['commit'][:7]}`, {d['date']}, {d['cpu']}, {d['system']}, one core; medians of {d['rounds']} rounds, "
           f"warm, in ms; load average {low:.2f} to {high:.2f}, {middle:.2f} in the middle. "
           f"Raw samples: [`{Path(path).name}`](../bench/external/results/{Path(path).name}).")
-  versions = "; ".join(f"{NAMES[l]}: {v}" for l, v in d["versions"].items() if l != "luajit")
+  short_ = lambda v: re.split(r"\s+(?:Copyright|--)", v)[0]
+  versions = "; ".join(f"{NAMES[l]}: {short_(v)}" for l, v in d["versions"].items() if l != "luajit")
   put(ROOT / "docs/benchmarks.md", "all", f"{said}\n\n{versions}; Otter: {d['rustc']}.\n\n{table(d, names, labels)}\n\n{score}")
   short = [l for l in ("otter", "lua", "luau", "luajit-off", "python", "wasmi") if l in labels]
   put(ROOT / "README.md", "short", table(d, SHORT, short))

@@ -84,14 +84,14 @@ def publish(path):
           f"load average {d['load'][0]:.2f} to {d['load'][1]:.2f}. Raw numbers: [`{path.name}`](../bench/external/results/{path.name}).")
   table = [said, "", "| ns for each instance and tick | Otter | Shards 1.x | Ahead |", "|---|---:|---:|---|"]
   table += [row(f"{int(n):,} instances with a little work each", f"instances {n}") for n in (100, 1000, 10000)]
-  table += [row(f"a wait inside {n} nested calls taken up again", f"depth {n}") for n in (1, 4, 16, 32)]
+  table += [row(f"a wait inside {n} nested call{'s' * (n > 1)} taken up again", f"depth {n}") for n in (1, 4, 16, 32)]
   table += ["", "| ns for a chain, by its length | Otter | Shards 1.x | Ahead |", "|---|---:|---:|---|"]
   table += [row(f"{what}, {n} times", f"{case} {n}") for case, what in CHAINS.items() for n in (8, 64, 256) if f"{case} {n}" in d["ns"]]
   ratios = {n: statistics.median(v["budget"]) / statistics.median(v["plain"]) for n, v in d["limit_ms"].items()}
   by = sorted(ratios, key=ratios.get)
   at = [r for r in sorted(ratios.values())]
   limit = [f"Of {len(by)} programs, a limit that is not reached costs {100 * (statistics.median(at) - 1):.0f} % in the middle, and under 10 % on {sum(r < 1.1 for r in at)}. "
-           f"The same session and file as the table after this one.", "", "| Program | without | with | |", "|---|---:|---:|---:|"]
+           f"From the same session and file as the tables after this one.", "", "| Program | without | with | |", "|---|---:|---:|---:|"]
   for n in reversed(by):
     v = d["limit_ms"][n]
     limit.append(f"| `{n}` | {number(statistics.median(v['plain']))} | {number(statistics.median(v['budget']))} | {100 * (ratios[n] - 1):+.0f} % |")

@@ -90,6 +90,17 @@ The whole file is [`crates/otter-lang/examples/embed.rs`](crates/otter-lang/exam
 Milliseconds, warm, on one x86-64 core; less is better. These are interpreters, LuaJIT with its compiler off (`-joff`).
 
 <!-- short -->
+| Program | Otter | Lua 5.5 | Luau | LuaJIT, `-joff` | Python | wasmi | Ahead of Otter |
+|---|---:|---:|---:|---:|---:|---:|---|
+| recursive Fibonacci of 30 | 9.45 | 25.9 | 29.8 | 21.6 | 43.1 | 11.5 |  |
+| 10,000 keys added and looked up | 1.11 | 2.01 | 1.85 | 0.915 | 1.59 | 9.58 | LuaJIT, `-joff` 1.2× |
+| text built, split, changed | 0.171 | 0.375 | 1.01 | 0.93 | 0.129 | 0.728 | Python 1.3× |
+| record fields set, with conversions | 0.273 | 1.49 | 0.91 | 0.9 | 1.18 |  |  |
+| a million rounds of arithmetic | 3.53 | 8.61 | 7.05 | 6.22 | 59.8 | 2.17 | wasmi 1.6× |
+| a record in a record, made anew | 1.76 | 3.12 | 1.37 | 2.05 | 3.33 |  | Luau 1.3× |
+| a balance charged or filled up | 0.504 | 2.82 | 1.44 | 1.87 | 3.57 |  |  |
+| words counted | 3.55 | 2.98 | 1.92 | 1.67 | 3.57 |  | LuaJIT, `-joff` 2.1×, Luau 1.8×, Lua 5.5 1.2× |
+| a list of records walked | 2.58 | 1.25 | 0.94 | 0.578 | 1.77 |  | LuaJIT, `-joff` 4.5×, Luau 2.7×, Lua 5.5 2.1×, Python 1.5× |
 <!-- end short -->
 
 [All programs, the conditions and the losses](docs/benchmarks.md) are on their own page, native LuaJIT among them. [The programs and the runner](bench/external/README.md) are in the repository, so you can measure them on your machine. These are small programs and say little about an application.
