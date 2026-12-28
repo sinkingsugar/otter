@@ -151,6 +151,7 @@ What the new engine asks of a device:
 - **A flow that has run keeps its register code**, 28 bytes an instruction beside the composed one. A mesh keeps the code of the functions it calls on the flat stack, too. All of it goes with the wire or the mesh.
 - **Translating needs working memory** for one flow at a time, some 38 bytes for each of its instructions and 28 for each of its slots, freed after.
 - **The stack** is used 0.7 to 1.1 KB deeper.
+- **Flash.** The firmware with the acceptance suites grows by 11 to 12 %: 2,182,656 to 2,418,816 bytes on the ESP32, 2,204,080 to 2,440,064 on the S3, 2,175,312 to 2,436,288 on the C3, 59 % of the 4 MB partition. By the symbols of the ESP32's, two thirds of what they account for is the VM and the instructions it translates (130 KB), then tables (31 KB) and the new tests (21 KB).
 
 On ESP-IDF (`SMALL` in `otter-core`) nothing else stays: a translation's tables and the text buffer are not kept for the next use, the flat stack is given back past 32 slots, code is cut to size, and the lists that speed up composing are not made. Kept as on a desktop, these took 12 KB, and the suites ran out of memory on the classic ESP32. So did the lexer's list of tokens, reserved in one piece of 35 KB: in a heap that has been used for a while the size of the largest piece matters as much as the sum.
 
