@@ -33,17 +33,18 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # (label, regular expression on the mangled symbol)
 FUNCTIONS = [
-    ("run (runtime)", r"inline3runNtNtNtB4_9stackless6engine11EngineCallsEB4_$"),
-    ("run (in-step child flows)", r"inline3runNtB2_7NoCallsEB4_$"),
-    ("run (metered)", r"inline3runINtB2_7MeteredNtNtNtB4_9stackless6engine11EngineCallsEEB4_$"),
-    ("construct", r"inline9construct"),
-    ("vm_call_op (runtime)", r"inline10vm_call_opNtNtNtB4_9stackless6engine11EngineCallsEB4_$"),
+    # The VM's loop: without a limit, with one, and near its end.
+    ("execute (runtime)", r"2vm7executeKb0_K"),
+    ("execute (metered)", r"2vm7executeKb1_Kb0_"),
+    ("execute (metered, careful)", r"2vm7executeKb1_KB"),
+    ("slow", r"2vm4slowEB|2vm4slow$"),
+    ("run", r"2vm3runEB|2vm3run$"),
     ("Engine::activate", r"6Engine8activate"),
     # The runtime's step loop (`steps::<false, false>`: not metered, not
     # locating); the evaluation's two instantiations are separate.
     ("engine steps (runtime)", r"6Engine5stepsKb0_K"),
 ]
-RUN = "run (runtime)"
+RUN = "execute (runtime)"
 
 
 def objdump():

@@ -4,7 +4,6 @@
 //! under a [`Meter`], and replaced by its value before the shard decodes its
 //! arguments. Results are cached by the pipeline and what it read.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -79,7 +78,7 @@ impl ComposeCtx<'_> {
   pub(super) fn evaluate(&mut self, flow: &[ShardDef]) -> Result<Var> {
     let limits = self.env.eval;
     let key = {
-      let mut hasher = DefaultHasher::new();
+      let mut hasher = crate::hash::Digest::new();
       flow.hash(&mut hasher);
       hasher.finish()
     };
@@ -226,6 +225,8 @@ impl ComposeCache {
       flow_index: None,
       scopes: super::Scopes::default(),
       initialized: super::Initialized::default(),
+      entry_input: None,
+      named_entry: false,
       failed_child: None,
       depth: 0,
       blocks: 0,
@@ -266,6 +267,8 @@ fn pipeline(
     flow_index: None,
     scopes: super::Scopes::default(),
     initialized: super::Initialized::default(),
+    entry_input: None,
+    named_entry: false,
     failed_child: None,
     depth,
     blocks: 0,
@@ -328,7 +331,8 @@ fn run(wire: Arc<CompiledWire>, meter: &Meter) -> Result<Var> {
   let mut locals = wire.fresh_locals();
   let table = Arc::new(wire.functions.clone());
   let mut engine = Engine::instantiate(wire, &mut ictx).map_err(|e| failure(e.to_string()))?;
-  let revisions = crate::reload::Revisions::default();
+  let mut revisions = crate::reload::Revisions::default();
+  revisions.flat.set_table(table.clone());
   let (mut mesh_frame, mut spawn_queue, mut waiting) =
     (Vec::new(), Vec::new(), crate::instance::Waiting::default());
   let completion = crate::wire_instance::Completion::detached("compose-time".into());

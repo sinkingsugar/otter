@@ -607,6 +607,10 @@ pub trait PureOp: 'static {
   /// The output type for an input type, or the accepted input types.
   fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]>;
   fn apply(input: &Var) -> Result<Var>;
+  /// `apply`, on an input that may be changed into the output.
+  fn apply_owned(input: &mut Var) -> Result<Var> {
+    Self::apply(input)
+  }
   /// In a compose-time evaluation, charges the work `apply` does beyond
   /// constant (`compose_time`'s list): by default none.
   fn meter(_input: &Var, _meter: &Meter) -> Result<()> {
@@ -652,6 +656,13 @@ impl<P: PureOp> LeafShard for Pure<P> {
       P::meter(input, meter)?;
     }
     P::apply(input).map(Flow::Next)
+  }
+
+  fn activate_owned(_: &(), _: &mut (), ctx: &mut impl LeafCtx, input: &mut Var) -> Result<Flow> {
+    if let Some(meter) = ctx.meter() {
+      P::meter(input, meter)?;
+    }
+    P::apply_owned(input).map(Flow::Next)
   }
 }
 
@@ -945,7 +956,13 @@ impl PureOp for ToStringOp {
   fn apply(input: &Var) -> Result<Var> {
     Ok(match input {
       Var::String(_) => input.clone(),
-      other => Var::string(&other.text()),
+      Var::Int(n) => Var::string(crate::var::Decimal::new(*n).as_str()),
+      other => {
+        return crate::var::build_text(|out| {
+          crate::var::write_text(other, out);
+          Ok(())
+        });
+      }
     })
   }
   fn meter(input: &Var, meter: &Meter) -> Result<()> {
@@ -963,6 +980,24 @@ const SCALARS: &[TypeName] = &[
   TypeName::Bool,
   TypeName::String,
 ];
+
+/// A text of up to 18 digits and nothing else, which cannot overflow: most
+/// texts that are an Int.
+fn decimal(text: &str) -> Option<i64> {
+  let digits = text.as_bytes();
+  if digits.is_empty() || digits.len() > 18 {
+    return None;
+  }
+  let mut n = 0i64;
+  for digit in digits {
+    let digit = digit.wrapping_sub(b'0');
+    if digit > 9 {
+      return None;
+    }
+    n = n * 10 + i64::from(digit);
+  }
+  Some(n)
+}
 
 pub struct ToIntOp;
 impl PureOp for ToIntOp {
@@ -992,9 +1027,9 @@ impl PureOp for ToIntOp {
         ));
       }
       Var::Bool(b) => i64::from(*b),
-      Var::String(s) => match s.trim().parse() {
-        Ok(i) => i,
-        Err(_) => return Err(fail("ToInt", &format!("{s:?} is not an Int"))),
+      Var::String(s) => match decimal(s).or_else(|| s.trim().parse().ok()) {
+        Some(i) => i,
+        None => return Err(fail("ToInt", &format!("{s:?} is not an Int"))),
       },
       _ => return Err(fail("ToInt", "input type mismatch")),
     }))
@@ -1402,6 +1437,12 @@ fn compose_expect<P: Narrowing>(
 /// A narrowing shard with a `default:` (as `Get(default:)`: a value of
 /// another type gives the default).
 pub struct Expecting<P>(std::marker::PhantomData<P>);
+
+/// Whether `leaf` is the shard that expects a `K`, with a default or not.
+pub(crate) fn expects<K: ExpectKind>(leaf: std::any::TypeId) -> bool {
+  use std::any::TypeId;
+  leaf == TypeId::of::<Pure<Expect<K>>>() || leaf == TypeId::of::<Expecting<Expect<K>>>()
+}
 
 impl<P: Narrowing> LeafShard for Expecting<P> {
   type Compiled = Option<Operand>;

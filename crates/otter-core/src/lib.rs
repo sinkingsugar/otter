@@ -7,6 +7,9 @@
 //! frame. [`Mesh`] schedules instances on an iterative, directly resumable
 //! engine (`stackless`), the same on native, wasm and ESP-IDF.
 
+// Every unsafe block says what it relies on and what upholds it.
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod args;
 pub mod bench;
 pub mod catalog;
@@ -34,6 +37,7 @@ pub mod signature;
 pub mod stackless;
 pub mod types;
 pub mod var;
+mod vm;
 mod wait;
 pub mod wire_instance;
 

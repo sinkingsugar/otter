@@ -283,6 +283,9 @@ pub struct CompiledFunction {
   /// A straight-line body with no call site or loop of its own: nothing
   /// to check for readiness at entry.
   pub(crate) vm_leaf: bool,
+  /// The body can run on the flat stack if everything it calls can
+  /// (`stackless::flat`): VM code from start to end, call sites included.
+  pub(crate) flat_ok: bool,
   /// A body with flow parameters that is straight-line except for the
   /// `Run`s of its blocks: a site passing straight-line blocks inlines it
   /// with the blocks in place of the `Run`s (docs/metaprogramming.md §3.2).
@@ -300,11 +303,16 @@ pub struct CompiledFunction {
 }
 
 impl CompiledFunction {
-  /// A fresh frame: every slot unset.
+  /// The slots of an invocation's frame: the locals, and the VM's
+  /// temporary after them.
+  pub(crate) fn frame(&self) -> usize {
+    self.locals.len() + 1
+  }
+
   /// A fresh frame: every slot unset, except `Keep` slots at their
   /// initial values.
   pub(crate) fn fresh_locals(&self) -> Vec<Var> {
-    let mut locals = vec![Var::None; self.locals.len()];
+    let mut locals = vec![Var::None; self.frame()];
     for keep in &self.keeps {
       locals[keep.slot] = keep.initial.clone();
     }
@@ -361,6 +369,8 @@ pub struct CallCompiled {
 }
 
 /// What a call passes for a flow parameter (docs/metaprogramming.md §3.2).
+// A flow is 216 bytes; a call passes a block or two, once, in compose output.
+#[allow(clippy::large_enum_variant)]
 pub enum BlockArg {
   /// A block written at the call site, composed against the caller's
   /// scope: it runs on the caller's locals.

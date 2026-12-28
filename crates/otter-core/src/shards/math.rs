@@ -1,7 +1,6 @@
 //! Arithmetic: `Math.Add`, `Math.Subtract`, `Math.Multiply`, `Math.Divide`
 //! (one compose and evaluation path, which the VM runs inline),
-//! `Math.Mod`, `Math.Max` and `Math.Min` (the same mixing, a separate
-//! evaluation path off the VM's), `Math.Inc`/`Math.Dec`, and unary shards
+//! `Math.Mod`, `Math.Max` and `Math.Min` (the same), `Math.Inc`/`Math.Dec`, and unary shards
 //! (`Math.Abs`, `Math.Round`, `Math.Floor`, `Math.Ceil`, `Math.Length`).
 //! All leaf shards. Names and aliases follow 1.x.
 
@@ -19,9 +18,9 @@ pub static ROUND: ShardType = leaf_type::<Unary<RoundOp>>();
 pub static FLOOR: ShardType = leaf_type::<Unary<FloorOp>>();
 pub static CEIL: ShardType = leaf_type::<Unary<CeilOp>>();
 pub static LENGTH: ShardType = leaf_type::<Length>();
-pub static MOD: ShardType = leaf_type::<Mixed<ModOp>>();
-pub static MAX: ShardType = leaf_type::<Mixed<MaxOp>>();
-pub static MIN: ShardType = leaf_type::<Mixed<MinOp>>();
+pub static MOD: ShardType = leaf_type::<Binary<ModOp>>();
+pub static MAX: ShardType = leaf_type::<Binary<MaxOp>>();
+pub static MIN: ShardType = leaf_type::<Binary<MinOp>>();
 
 /// Types arithmetic works on (same type on both sides).
 pub const ARITHMETIC: &[TypeName] = &[
@@ -38,6 +37,10 @@ pub enum BinOp {
   Subtract,
   Multiply,
   Divide,
+  /// The remainder, with the sign of the left side.
+  Mod,
+  Max,
+  Min,
 }
 
 impl BinOp {
@@ -48,6 +51,22 @@ impl BinOp {
       BinOp::Subtract => format!("cannot subtract {operand} from {input}"),
       BinOp::Multiply => format!("cannot multiply {input} by {operand}"),
       BinOp::Divide => format!("cannot divide {input} by {operand}"),
+      BinOp::Mod | BinOp::Max | BinOp::Min => {
+        format!("{} cannot take {input} with {operand}", self.name())
+      }
+    }
+  }
+
+  /// The shard's name, for its errors.
+  pub(crate) fn name(self) -> &'static str {
+    match self {
+      BinOp::Add => "Math.Add",
+      BinOp::Subtract => "Math.Subtract",
+      BinOp::Multiply => "Math.Multiply",
+      BinOp::Divide => "Math.Divide",
+      BinOp::Mod => "Math.Mod",
+      BinOp::Max => "Math.Max",
+      BinOp::Min => "Math.Min",
     }
   }
 
@@ -57,6 +76,10 @@ impl BinOp {
       BinOp::Subtract => a.checked_sub(b),
       BinOp::Multiply => a.checked_mul(b),
       BinOp::Divide => a.checked_div(b),
+      // `i64::MIN % -1` is 0; only `checked_rem` calls it an overflow.
+      BinOp::Mod => (b != 0).then(|| a.wrapping_rem(b)),
+      BinOp::Max => Some(a.max(b)),
+      BinOp::Min => Some(a.min(b)),
     }
   }
 
@@ -66,12 +89,16 @@ impl BinOp {
       BinOp::Subtract => a - b,
       BinOp::Multiply => a * b,
       BinOp::Divide => a / b,
+      BinOp::Mod => a % b,
+      BinOp::Max => a.max(b),
+      BinOp::Min => a.min(b),
     }
   }
 
   /// The same operation in f32. For these four operations the result equals
   /// computing in f64 and rounding once (double rounding is innocuous when
   /// the wide format has at least 2p+2 bits; f64 has 53 against f32's 24),
+  /// and a remainder, a maximum and a minimum are exact in either,
   /// so the vector fast paths below agree with the component rule.
   pub(crate) fn f32(self, a: f32, b: f32) -> f32 {
     match self {
@@ -79,6 +106,9 @@ impl BinOp {
       BinOp::Subtract => a - b,
       BinOp::Multiply => a * b,
       BinOp::Divide => a / b,
+      BinOp::Mod => a % b,
+      BinOp::Max => a.max(b),
+      BinOp::Min => a.min(b),
     }
   }
 }
@@ -169,7 +199,7 @@ fn components(v: &Var) -> Option<([f64; 4], Option<usize>)> {
 /// follow IEEE (division by zero is infinite).
 #[cold]
 fn int_failure(op: BinOp, name: &str, rhs: i64) -> Error {
-  Error::Activation(if rhs == 0 && op == BinOp::Divide {
+  Error::Activation(if rhs == 0 && matches!(op, BinOp::Divide | BinOp::Mod) {
     format!("{name}: division by zero")
   } else {
     format!("{name}: integer overflow")
@@ -241,19 +271,6 @@ pub(crate) fn compose_binary(
   name: &'static str,
   op: BinOp,
 ) -> Result<Composed<Operand>> {
-  compose_mixed(args, ctx, name, |operand, input| {
-    op.mismatch(operand, input)
-  })
-}
-
-/// [`compose_binary`] for any operation, with its mismatch message
-/// (`mismatch(operand, input)`).
-fn compose_mixed(
-  args: &Args,
-  ctx: &mut ComposeCtx<'_>,
-  name: &'static str,
-  mismatch: impl FnOnce(Type, Type) -> String,
-) -> Result<Composed<Operand>> {
   let (operand, ty) = Operand::compose_arg(args, "operand", name, ctx)?;
   let input = ctx.input();
   let mixed = match (Shape::of_type(input), Shape::of_type(ty)) {
@@ -266,7 +283,7 @@ fn compose_mixed(
         Phase::Compose,
         "input-type-mismatch",
         "input-type-mismatch",
-        mismatch(ty, input),
+        op.mismatch(ty, input),
       )
       .shard(name)
       .param("operand", Some(args.param_index("operand")))
@@ -375,16 +392,6 @@ impl<S: BinarySpec> LeafShard for Binary<S> {
 
 // --- Math.Mod, Math.Max, Math.Min ---
 
-/// One operation that mixes like the arithmetic shards ([`Shape::mix`]) but
-/// is not one of the VM's: per component, in f64 rounded once to f32 for
-/// vectors.
-pub trait MixedSpec: 'static {
-  const DESC: ShardDesc;
-  /// Int with Int; an `Err` is an activation error (its message).
-  fn int(a: i64, b: i64) -> std::result::Result<i64, &'static str>;
-  fn float(a: f64, b: f64) -> f64;
-}
-
 pub struct ModOp;
 pub struct MaxOp;
 pub struct MinOp;
@@ -402,7 +409,7 @@ const fn mixed_desc(
   }
 }
 
-impl MixedSpec for ModOp {
+impl BinarySpec for ModOp {
   const DESC: ShardDesc = mixed_desc(
     "Math.Mod",
     crate::shard_doc!("Outputs the remainder of dividing the input by the operand."),
@@ -411,19 +418,10 @@ impl MixedSpec for ModOp {
     ),
     &["Mod"],
   );
-  fn int(a: i64, b: i64) -> std::result::Result<i64, &'static str> {
-    // `i64::MIN % -1` is 0; only `checked_rem` calls it an overflow.
-    match b {
-      0 => Err("division by zero"),
-      _ => Ok(a.wrapping_rem(b)),
-    }
-  }
-  fn float(a: f64, b: f64) -> f64 {
-    a % b
-  }
+  const OP: BinOp = BinOp::Mod;
 }
 
-impl MixedSpec for MaxOp {
+impl BinarySpec for MaxOp {
   const DESC: ShardDesc = mixed_desc(
     "Math.Max",
     crate::shard_doc!("Outputs the larger of the input and the operand."),
@@ -432,15 +430,10 @@ impl MixedSpec for MaxOp {
     ),
     &["Max"],
   );
-  fn int(a: i64, b: i64) -> std::result::Result<i64, &'static str> {
-    Ok(a.max(b))
-  }
-  fn float(a: f64, b: f64) -> f64 {
-    a.max(b)
-  }
+  const OP: BinOp = BinOp::Max;
 }
 
-impl MixedSpec for MinOp {
+impl BinarySpec for MinOp {
   const DESC: ShardDesc = mixed_desc(
     "Math.Min",
     crate::shard_doc!("Outputs the smaller of the input and the operand."),
@@ -449,63 +442,7 @@ impl MixedSpec for MinOp {
     ),
     &["Min"],
   );
-  fn int(a: i64, b: i64) -> std::result::Result<i64, &'static str> {
-    Ok(a.min(b))
-  }
-  fn float(a: f64, b: f64) -> f64 {
-    a.min(b)
-  }
-}
-
-/// `input op operand` for a [`MixedSpec`]: the rule of [`arith`].
-fn mixed<S: MixedSpec>(input: &Var, operand: &Var) -> Result<Var> {
-  let name = S::DESC.name;
-  if let (Var::Int(a), Var::Int(b)) = (input, operand) {
-    return S::int(*a, *b)
-      .map(Var::Int)
-      .map_err(|e| Error::Activation(format!("{name}: {e}")));
-  }
-  let (Some((a, na)), Some((b, nb))) = (components(input), components(operand)) else {
-    return Err(mismatch(name));
-  };
-  let size = match (na, nb) {
-    (Some(n), Some(m)) if n != m => return Err(mismatch(name)),
-    (Some(n), _) | (_, Some(n)) => n,
-    (None, None) => return Ok(Var::Float(S::float(a[0], b[0]))),
-  };
-  let mut r = [0f32; 4];
-  for (i, out) in r.iter_mut().enumerate() {
-    let x = if na.is_some() { a[i] } else { a[0] };
-    let y = if nb.is_some() { b[i] } else { b[0] };
-    *out = S::float(x, y) as f32;
-  }
-  Ok(match size {
-    2 => Var::float2(r[0], r[1]),
-    3 => Var::float3(r[0], r[1], r[2]),
-    _ => Var::float4(r[0], r[1], r[2], r[3]),
-  })
-}
-
-pub struct Mixed<S>(std::marker::PhantomData<S>);
-
-impl<S: MixedSpec> LeafShard for Mixed<S> {
-  type Compiled = Operand;
-  type State = ();
-  const DESC: ShardDesc = S::DESC;
-
-  fn compose(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<Operand>> {
-    compose_mixed(args, ctx, S::DESC.name, |operand, input| {
-      format!("{} cannot take {input} with {operand}", S::DESC.name)
-    })
-  }
-
-  fn instantiate(_: &Operand, _: &mut InstanceCtx) -> Result<()> {
-    Ok(())
-  }
-
-  fn activate(op: &Operand, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
-    Ok(Flow::Next(mixed::<S>(input, &op.get(ctx))?))
-  }
+  const OP: BinOp = BinOp::Min;
 }
 
 // --- Math.Dec ---

@@ -131,17 +131,17 @@ const DEPTHS: [usize; 4] = if cfg!(target_os = "espidf") {
   [1, 4, 16, 32]
 };
 
-/// The levels of `nested` that are frames of their own: `Maybe` and `Sub`.
-/// `If` and `Repeat` are flat code in their parent's frame and dispatch
+/// The levels of `nested` that are frames of their own: `Maybe`. `If`,
+/// `Repeat` and `Sub` are flat code in their parent's frame and dispatch
 /// nothing.
 fn framed(depth: usize) -> u64 {
-  (0..depth).filter(|i| i % 4 >= 2).count() as u64
+  (0..depth).filter(|i| i % 4 == 2).count() as u64
 }
 
 /// The levels of `nested_with_functions` that are frames of their own: the
-/// call, `Maybe` and `Sub`.
+/// call and `Maybe`.
 fn framed_with_functions(depth: usize) -> u64 {
-  (0..depth).filter(|i| i % 4 != 1).count() as u64
+  (0..depth).filter(|i| i % 2 == 0).count() as u64
 }
 
 #[test]

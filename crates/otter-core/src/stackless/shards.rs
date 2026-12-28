@@ -274,6 +274,13 @@ impl Shard for Call {
       crate::function::CallTarget::Direct(body) if !c.stateful() && body.vm_only => {
         Some(crate::inline::InlineOp(crate::inline::Op::VmCall))
       }
+      // Whether it does run on the flat stack is known when linked.
+      crate::function::CallTarget::Direct(body) if body.flat_ok => {
+        Some(crate::inline::InlineOp(crate::inline::Op::CallFlat))
+      }
+      crate::function::CallTarget::Lazy { def, .. } if !def.has_flow_params() => {
+        Some(crate::inline::InlineOp(crate::inline::Op::CallFlat))
+      }
       _ => None,
     }
   }

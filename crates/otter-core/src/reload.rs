@@ -52,6 +52,8 @@ pub struct Revisions {
   /// scheduler nothing per activation, where a pointer of their own cost
   /// two instructions each (instruction gate, 2026-10-11).
   pub(crate) services: crate::service::Services,
+  /// The mesh's flat calls: what sites resolve to, and the stack.
+  pub(crate) flat: crate::stackless::flat::Flat,
 }
 
 impl Default for Revisions {
@@ -61,6 +63,7 @@ impl Default for Revisions {
       revision: 0,
       lookups: Cell::new(0),
       services: Default::default(),
+      flat: Default::default(),
     }
   }
 }
@@ -71,9 +74,11 @@ impl Revisions {
     self.functions.get(key).cloned()
   }
 
-  pub fn install(&mut self, functions: FunctionRegistry) {
+  /// `table` is the mesh's from now on, with the same bodies.
+  pub(crate) fn install(&mut self, functions: FunctionRegistry, table: Arc<FunctionRegistry>) {
     self.functions = functions;
     self.revision += 1;
+    self.flat.set_table(table);
   }
 }
 

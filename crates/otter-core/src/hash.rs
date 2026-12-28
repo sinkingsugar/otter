@@ -10,9 +10,50 @@
 //! it likes, so a fixed seed exposes nothing new. Maps a host passes in
 //! (`defines`) stay standard.
 
-use std::hash::{BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasherDefault, DefaultHasher, Hasher};
 
 /// SipHash with fixed keys.
 pub type FixedState = BuildHasherDefault<DefaultHasher>;
 pub type HashMap<K, V> = std::collections::HashMap<K, V, FixedState>;
 pub type HashSet<T> = std::collections::HashSet<T, FixedState>;
+
+/// `DefaultHasher::new()` for a definition: its many small fields are put
+/// together before they are hashed, since each write to SipHash costs as
+/// much as hashing several of them.
+pub(crate) struct Digest {
+  hasher: DefaultHasher,
+  buffer: [u8; 128],
+  filled: usize,
+}
+
+impl Digest {
+  pub(crate) fn new() -> Digest {
+    Digest {
+      hasher: DefaultHasher::new(),
+      buffer: [0; 128],
+      filled: 0,
+    }
+  }
+}
+
+impl Hasher for Digest {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    if self.filled + bytes.len() > self.buffer.len() {
+      self.hasher.write(&self.buffer[..self.filled]);
+      self.filled = 0;
+      if bytes.len() > self.buffer.len() {
+        self.hasher.write(bytes);
+        return;
+      }
+    }
+    self.buffer[self.filled..][..bytes.len()].copy_from_slice(bytes);
+    self.filled += bytes.len();
+  }
+
+  fn finish(&self) -> u64 {
+    let mut hasher = self.hasher.clone();
+    hasher.write(&self.buffer[..self.filled]);
+    hasher.finish()
+  }
+}

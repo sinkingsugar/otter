@@ -332,14 +332,19 @@ impl<const EQUAL: bool> LeafShard for Assert<EQUAL> {
     if values_equal(input, &value) == EQUAL {
       return Ok(Flow::Next(input.clone()));
     }
-    Err(fail(
-      Self::NAME,
-      &if EQUAL {
-        format!("expected {value}, got {input}")
-      } else {
-        format!("expected anything but {value}")
-      },
-    ))
+    Err(assertion_failed(EQUAL, input, &value))
+  }
+}
+
+/// What a failed `Assert.Is` (`equal`) or `Assert.IsNot` says.
+#[cold]
+pub(crate) fn assertion_failed(equal: bool, input: &Var, value: &Var) -> Error {
+  if equal {
+    let message = format!("expected {value}, got {input}");
+    fail(Assert::<true>::NAME, &message)
+  } else {
+    let message = format!("expected anything but {value}");
+    fail(Assert::<false>::NAME, &message)
   }
 }
 

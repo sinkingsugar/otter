@@ -6587,3 +6587,117 @@ fn if_with_included_files() {
   );
   assert_eq!(report.conditionals[0].file, "lib.shs");
 }
+
+fn result(source: &str) -> Var {
+  completed(&run(source, &no_defines()), "root")
+}
+
+/// `Update` of a key: the variable's table changes, and no other name of it
+/// (the cases from Gemini's fa6c6a6, and more).
+#[test]
+fn update_sets_a_key_and_adds_one() {
+  let out = result(
+    r#"
+    {a: 1 b: "old" c: {n: 1}} | Var(s)
+    s = before
+    42 | Update(s "a")
+    "new" | Update(s "b")
+    {n: 2} | Update(s "c")
+    [before.a before.b before.c.n s.a s.b s.c.n]
+    "#,
+  );
+  assert_eq!(out.text(), "[1 old 1 42 new 2]");
+  // Any key of a variable that starts as `{}`, added or set, literal or not,
+  // and the entries stay in key order.
+  let out = result(
+    r#"
+    {} | Var(t)
+    "m" = key
+    1 | Update(t key)
+    2 | Update(t "z")
+    t = before
+    3 | Update(t "a")
+    "text" | Update(t key)
+    [t before (t | Count) (t | Take("none such"))]
+    "#,
+  );
+  assert_eq!(out.text(), "[{a: 3 m: text z: 2} {m: 1 z: 2} 3 none]");
+  // Its input goes on, as a plain `Update`'s.
+  let out = result("{a: 1} | Var(s)\n5 | Update(s \"a\") | Math.Add(1) = x\n[x s.a]");
+  assert_eq!(out.text(), "[6 5]");
+  // A table put into itself is the table as it was.
+  let out = result("{} | Var(t)\n1 | Update(t \"a\")\nt | Update(t \"b\")\nt");
+  assert_eq!(out.text(), "{a: 1 b: {a: 1}}");
+}
+
+#[test]
+fn update_of_a_key_is_checked_when_composing() {
+  let refused = [
+    ("{a: 1} | Var(s)\n2 | Update(s \"b\")", "unknown-key"),
+    (
+      "{a: 1} | Var(s)\n\"x\" | Update(s \"a\")",
+      "variable-type-mismatch",
+    ),
+    (
+      "{a: 1} | Var(s)\n\"a\" | Var(k)\n2 | Update(s k)",
+      "variable-type-mismatch",
+    ),
+    (
+      "[1] | Var(s)\n2 | Update(s \"a\")",
+      "variable-type-mismatch",
+    ),
+    ("{a: 1} = s\n2 | Update(s \"a\")", "immutable-binding"),
+  ];
+  for (source, code) in refused {
+    assert_eq!(check(source).diagnostics[0].code, code, "{source}");
+  }
+}
+
+/// A record built again from its own entries is changed in place, whatever
+/// is written in what order.
+#[test]
+fn a_record_built_from_itself_reads_before_it_writes() {
+  let out = result(
+    r#"
+    {a: 10 b: 20 c: "keep"} | Var(s)
+    s = before
+    {a: s.b b: s.a c: s.c} | Update(s)
+    {a: (s.a | Math.Add(1)) b: s.b c: ([s.c "!"] | String.Join)} | Update(s)
+    0 | Var(ticks)
+    {a: (Math.Inc(ticks) s.a) b: (Math.Inc(ticks) ticks) c: s.c} | Update(s)
+    [before s ticks]
+    "#,
+  );
+  assert_eq!(
+    out.text(),
+    "[{a: 10 b: 20 c: keep} {a: 21 b: 2 c: keep!} 2]"
+  );
+  // A failure halfway changes nothing.
+  let out = result(
+    r#"
+    {a: 7 b: 9} | Var(s)
+    Maybe({ {a: 1 b: (1 | Math.Divide(0))} | Update(s) none } {none} silent: true)
+    s
+    "#,
+  );
+  assert_eq!(out.text(), "{a: 7 b: 9}");
+}
+
+/// Two names, one slot: a value saved, given to an inlined call or bound
+/// again is read where it is only while that place keeps it.
+#[test]
+fn a_saved_value_does_not_follow_its_variable() {
+  let out = result(
+    r#"
+    1 | Var(x)
+    [1 2] | Var(xs)
+    x = first
+    xs = whole
+    x | When({IsMore(0)} { 10 | Update(x) 3 | Push(xs) })
+    x | SubFlow({ 20 | Update(x) }) = passed
+    Repeat({ x = now Math.Inc(x) now | Push(xs) } times: 2)
+    [first whole passed x xs]
+    "#,
+  );
+  assert_eq!(out.text(), "[1 [1 2] 10 22 [1 2 3 20 21]]");
+}

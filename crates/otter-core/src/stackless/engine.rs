@@ -109,14 +109,8 @@ struct Continuation {
   /// A stateless call whose kept frames hold native state to reset at exit
   /// (set at entry from the body entered, so the exit asks no frame).
   resets: bool,
-  /// The node is a call (set at build): its entry may run inside this step.
-  is_call: bool,
-  /// For a stateless, non-recursive call site whose kept frame holds a
-  /// straight-line body: the site, so the VM runs it on the kept frame's
-  /// locals (`EngineCalls::callee`). Set when the frame path last entered
-  /// the site, cleared when the children are replaced. The site lives in
-  /// the flow this frame runs, which outlives the frame.
-  vm: Option<std::ptr::NonNull<CallCompiled>>,
+  /// Where the site's calls run on the flat stack (`EngineCalls::link`).
+  linked: super::flat::Linked,
   phase: u32,
   once_done: bool,
   /// The body a call site selected at its last entry (golden path §11);
@@ -251,30 +245,19 @@ impl Frame {
       unreachable!("an invocation's frame holds its function")
     };
     let invocation = self.invocation.as_mut().expect("function frame");
+    // All but the last, the VM's temporary: it leaves nothing there to release.
+    let locals = &mut invocation.locals[..body.locals.len()];
     if body.keeps.is_empty() {
-      for local in invocation.locals.iter_mut() {
+      for local in locals {
         *local = Var::None;
       }
     } else {
-      for (slot, local) in invocation.locals.iter_mut().enumerate() {
+      for (slot, local) in locals.iter_mut().enumerate() {
         if !body.persistent(slot) {
           *local = Var::None;
         }
       }
     }
-  }
-}
-
-/// The VM form of a call site with a kept frame, when it has one: a
-/// stateless, non-recursive site whose body is straight-line code.
-fn vm_site(
-  call: &CallCompiled,
-  body: &Arc<CompiledFunction>,
-) -> Option<std::ptr::NonNull<CallCompiled>> {
-  if !call.stateful() && body.vm_only && matches!(call.target, CallTarget::Direct(_)) {
-    Some(std::ptr::NonNull::from(call))
-  } else {
-    None
   }
 }
 
@@ -468,6 +451,20 @@ pub(crate) fn failure_path(meter: &crate::compose_time::Meter) -> Vec<PathStep> 
   path
 }
 
+/// A call to `name` past the mesh's `max_call_depth`.
+#[cold]
+pub(crate) fn recursion_limit(name: &str, limit: usize, depth: usize) -> Error {
+  use crate::diagnostic::{Diagnostic, Phase};
+  let mut d = Diagnostic::new(
+    Phase::Activate,
+    "activation-error",
+    "recursion-limit",
+    format!("{name} exceeds max_call_depth {limit} at depth {depth}"),
+  );
+  d.path.push(PathStep::Function(name.to_string()));
+  Error::Diagnostic(Box::new(d.shard(name)))
+}
+
 /// What one frame step asks the loop to do next.
 enum Next {
   Continue,
@@ -543,7 +540,6 @@ impl Engine {
         let state = if let Some(control) = node.control() {
           let mut c = Continuation {
             children: Vec::with_capacity(control.len()),
-            is_call: matches!(control, Control::Call(_)),
             ..Continuation::default()
           };
           if let Control::Custom(custom) = control {
@@ -686,7 +682,6 @@ impl Engine {
             // A stateless call that is no longer inlined: a site never entered.
             (Unit::Inlined(..), Unit::Own(_)) => {
               let c = Continuation {
-                is_call: true,
                 ..Continuation::default()
               };
               let state = State::Control(Box::new(c));
@@ -732,17 +727,13 @@ impl Engine {
         old_flow.nodes[i].control(),
         new_flow.nodes[j].control(),
       ) {
-        (State::Control(mut c), Some(Control::Call(old)), Some(Control::Call(new))) => {
+        (State::Control(mut c), Some(Control::Call(old)), Some(Control::Call(_))) => {
           // The site keeps the body its frames run: selected at the next
           // entry against the installed revision, like any call site.
           if c.function.is_none()
             && let CallTarget::Direct(body) = &old.target
           {
             c.function = Some(body.clone());
-          }
-          // The VM form points at the site, which now lives in the new body.
-          if c.vm.is_some() {
-            c.vm = Some(std::ptr::NonNull::from(new));
           }
           State::Control(c)
         }
@@ -867,19 +858,7 @@ impl Engine {
       )
     };
     if depth >= ctx.max_call_depth {
-      use crate::diagnostic::{Diagnostic, PathStep, Phase};
-      let name = &call.def().name;
-      let mut d = Diagnostic::new(
-        Phase::Activate,
-        "activation-error",
-        "recursion-limit",
-        format!(
-          "{name} exceeds max_call_depth {} at depth {depth}",
-          ctx.max_call_depth
-        ),
-      );
-      d.path.push(PathStep::Function(name.clone()));
-      return Err(Error::Diagnostic(Box::new(d.shard(name))));
+      return Err(recursion_limit(&call.def().name, ctx.max_call_depth, depth));
     }
     // The body, and the table it pins for recursive calls underneath it.
     let (body, table) = match &call.target {
@@ -937,7 +916,6 @@ impl Engine {
             let c = self.continuation(h);
             let old = std::mem::replace(&mut c.children, migrated.into_iter().collect());
             c.function = Some(next.clone());
-            c.vm = None;
             for child in old {
               self.cleanup_tree(
                 child,
@@ -970,11 +948,9 @@ impl Engine {
       locals,
       table: table.clone(),
     }));
-    let vm = vm_site(call, body);
     let c = self.continuation(h);
     c.children.push(child);
     c.resets = !call.stateful() && body.native_state;
-    c.vm = vm;
     Ok(())
   }
 
@@ -1076,14 +1052,7 @@ impl Engine {
         frame.value.clone()
       };
       self.switch_scope(block_scope, ctx);
-      let result = crate::inline::run(
-        &flow.code,
-        0,
-        input,
-        ctx.locals,
-        ctx.mesh_frame,
-        &crate::inline::NoCalls,
-      );
+      let result = crate::vm::run(flow, 0, input, ctx.locals, ctx.mesh_frame, None, None);
       if result.is_err() {
         release_slots(flow, ctx.locals);
       }
@@ -1427,7 +1396,7 @@ impl Engine {
     // (`Request::Prepare`), which takes a step of its own; a call to a
     // straight-line body, and a `Repeat` of one, run inside the VM segment.
     let f = self.frames.get_mut(h).expect("live frame");
-    let index = f.pc();
+    let mut index = f.pc();
     let flow = f.flow();
     // A compose-time evaluation pays for every step that starts work (a
     // completion only delivers work already paid for); out of fuel, the
@@ -1439,50 +1408,56 @@ impl Engine {
           // is at this instruction; a run moves it along.
           meter.at(index);
         }
-        meter.step().err()
+        // Entering a composite's flow, which may be empty: a composite that
+        // keeps entering one must run out too.
+        if index == 0 && matches!(f.code, Code::Child(..) | Code::Block(..)) {
+          meter.step().err()
+        } else {
+          None
+        }
       }
       _ => None,
     };
     // The VM runs every instruction it can, leaf or composite, as one
     // segment; it stops before a node that activates through its shard, a
-    // composite without a VM form, or a call site that is not ready, and
-    // those take the paths below. A segment that made no progress (a call
-    // site not ready) falls through to the composite path of that node.
+    // composite without a VM form, or a call it cannot make, and those take
+    // the paths below, in this step.
     let vm = vm_error.is_none()
       && completed.is_none()
-      && index < flow.code.len()
-      && !matches!(flow.code[index].op, crate::inline::Op::Fallback);
+      && match flow.code.get(index).map(|i| &i.op) {
+        None | Some(crate::inline::Op::Fallback) => false,
+        // A call the VM left is being entered; and a run that locates its
+        // failure calls on frames, which record where it passed.
+        Some(crate::inline::Op::VmCall | crate::inline::Op::CallFlat) => {
+          !LOCATE && matches!(&f.states[flow.node_at(index)], State::Control(c) if c.phase == 0)
+        }
+        Some(_) => true,
+      };
     let f = if vm {
       let value = std::mem::replace(&mut f.value, Var::None);
       let depth = f.call_depth as usize;
       let calls = EngineCalls {
         frames: &mut self.frames,
         h,
-        revision: ctx.reload_revision(),
+        revisions: std::ptr::from_ref(ctx.revisions),
         max_depth: ctx.max_call_depth,
         depth,
       };
-      // One runner call per step, as before: a segment stops at a
-      // constructor or after one, and the next step continues it.
-      let result = if flow.code[index].is_constructor() {
-        crate::inline::construct(&flow.code, index, value, ctx.locals, ctx.mesh_frame, meter)
-      } else if let Some(meter) = meter {
-        let calls = crate::inline::Metered {
-          inner: calls,
-          meter,
-        };
-        crate::inline::run(&flow.code, index, value, ctx.locals, ctx.mesh_frame, &calls)
-      } else {
-        crate::inline::run(&flow.code, index, value, ctx.locals, ctx.mesh_frame, &calls)
-      };
+      let result = crate::vm::run(
+        flow,
+        index,
+        value,
+        ctx.locals,
+        ctx.mesh_frame,
+        meter,
+        Some(&calls),
+      );
       let f = self.frames.get_mut(h).expect("live frame");
       match result {
         Ok((pc, value)) => {
           f.value = value;
-          if pc != index {
-            f.pc = pc as u32;
-            return Next::Continue;
-          }
+          f.pc = pc as u32;
+          index = pc;
         }
         Err(err) => vm_error = Some(err),
       }
@@ -1490,6 +1465,15 @@ impl Engine {
     } else {
       f
     };
+    // The engine runs this instruction itself: charged here, as the VM
+    // charges the ones it runs.
+    if let Some(meter) = meter
+      && vm_error.is_none()
+      && completed.is_none()
+      && index < flow.code.len()
+    {
+      vm_error = meter.step().err();
+    }
     // A completed stateless call: a recursive site releases its frames (a
     // group's depth varies per call); any other site keeps them for the
     // next call and resets what lives for one invocation (the invocation's
@@ -1803,47 +1787,22 @@ fn dispatch<const METERED: bool, const LOCATE: bool>(
     if !flow.leaf {
       return Ok(dispatched);
     }
-    let result = match meter {
-      Some(meter) if LOCATE => {
-        let result = crate::inline::run(
-          &flow.code,
-          0,
-          input.clone(),
-          ctx.locals,
-          ctx.mesh_frame,
-          &crate::inline::Metered {
-            inner: crate::inline::NoCalls,
-            meter,
-          },
-        );
-        if result.is_err() {
-          record(
-            meter,
-            Location::Leaf(nodes[node].clone(), i as u32, meter.pc() as u32),
-          );
-        }
-        result
-      }
-      None => crate::inline::run(
-        &flow.code,
-        0,
-        input.clone(),
-        ctx.locals,
-        ctx.mesh_frame,
-        &crate::inline::NoCalls,
-      ),
-      Some(meter) => crate::inline::run(
-        &flow.code,
-        0,
-        input.clone(),
-        ctx.locals,
-        ctx.mesh_frame,
-        &crate::inline::Metered {
-          inner: crate::inline::NoCalls,
-          meter,
-        },
-      ),
-    };
+    let result = crate::vm::run(
+      flow,
+      0,
+      input.clone(),
+      ctx.locals,
+      ctx.mesh_frame,
+      meter,
+      None,
+    );
+    if LOCATE && result.is_err() {
+      let meter = meter.expect("a located activation is metered");
+      record(
+        meter,
+        Location::Leaf(nodes[node].clone(), i as u32, meter.pc() as u32),
+      );
+    }
     if result.is_err() {
       release_slots(flow, ctx.locals);
     }
@@ -1991,14 +1950,7 @@ fn dispatch_custom(
           held.input = child_input;
           return Ok(Dispatch::EnterCustom(child));
         }
-        let result = crate::inline::run(
-          &flow.code,
-          0,
-          child_input,
-          ctx.locals,
-          ctx.mesh_frame,
-          &crate::inline::NoCalls,
-        );
+        let result = crate::vm::run(flow, 0, child_input, ctx.locals, ctx.mesh_frame, None, None);
         if result.is_err() {
           release_slots(flow, ctx.locals);
         }
@@ -2016,122 +1968,104 @@ fn dispatch_custom(
   }
 }
 
-/// The engine's side of the VM's call sites (`inline::VmCalls`)
-/// for one frame. Copyable: a nested run gets its own for the frame it
-/// runs in (a callee's kept frame, a loop's child frame).
-#[derive(Clone, Copy)]
-struct EngineCalls {
+/// The engine's side of the VM's call sites, for one frame.
+pub(crate) struct EngineCalls {
   /// The arena, outliving every run it serves (the step holds the engine).
   frames: *mut Arena<Frame>,
   h: Handle,
-  revision: u64,
+  /// The mesh's, alive for the activation.
+  revisions: *const crate::reload::Revisions,
   max_depth: usize,
   depth: usize,
 }
 
 impl EngineCalls {
-  // A raw-pointer view by design (see the safety note); the lint wants
-  // `&mut self`, which a copyable value lent to a run cannot offer.
-  #[allow(clippy::mut_from_ref)]
-  fn arena(&self) -> &mut Arena<Frame> {
-    // SAFETY: the step that created this value holds `&mut Engine` for the
-    // whole run; the run addresses frames only through these calls, one at
-    // a time, and the returned borrows never outlive the run (callee code
-    // and locals are handed out as raw or `'static` references with the
-    // contract documented at `VmCallee`).
-    unsafe { &mut *self.frames }
+  fn revisions(&self) -> &crate::reload::Revisions {
+    // SAFETY: a shared reference the context holds for the activation.
+    unsafe { &*self.revisions }
   }
 
-  /// The kept callee frame of the call site at `site`, with the site
-  /// itself: `None` unless the site is stateless, non-recursive, at phase
-  /// 0, at the current revision, with a kept frame whose body is
-  /// straight-line, and within the call depth.
-  fn callee(
-    &self,
-    site: usize,
-  ) -> Option<(
-    &'static CallCompiled,
-    Handle,
-    &'static CompiledFunction,
-    *mut [Var],
-  )> {
-    let frames = self.arena();
-    let f = frames.get(self.h)?;
-    let State::Control(c) = f.states.get(f.flow().node_at(site))? else {
-      return None;
-    };
-    if !c.is_call || c.phase != 0 || c.revision != self.revision || self.depth >= self.max_depth {
-      return None;
-    }
-    let call = c.vm?;
-    let child = *c.children.first()?;
-    let frame = frames.get_mut(child)?;
-    let Code::Function(body) = &frame.code else {
-      return None;
-    };
-    let body: *const CompiledFunction = Arc::as_ptr(body);
-    let locals: *mut [Var] = frame.invocation.as_mut()?.locals.as_mut_slice();
-    // SAFETY (lifetimes): the site lives in the flow of frame `h` and the
-    // body in the kept frame, both outliving the run this serves (it ends
-    // with the step; see `Continuation::vm`).
-    let (call, body) = unsafe { (&*call.as_ptr(), &*body) };
-    Some((call, child, body, locals))
-  }
-}
-
-impl crate::inline::VmCalls for EngineCalls {
-  fn enter(&self, site: usize) -> Option<crate::inline::VmCallee<Self>> {
-    let (call, child, body, locals) = self.callee(site)?;
-    let calls = EngineCalls {
-      frames: self.frames,
-      h: child,
-      revision: self.revision,
-      max_depth: self.max_depth,
-      depth: self.depth + 1,
-    };
-    if !body.vm_leaf && !crate::inline::vm_ready(&body.flow.code, &calls) {
-      return None;
-    }
-    Some(crate::inline::VmCallee {
-      code: &body.flow.code,
-      constructors: body
-        .flow
-        .code
-        .iter()
-        .any(crate::inline::Instruction::is_constructor),
-      locals,
-      param_slots: &body.param_slots,
-      input_slot: body.input_slot,
-      args: &call.args,
-      ignores_input: call.def().ignores_input(),
-      calls,
-    })
+  pub(crate) fn flat(&self) -> &super::flat::Flat {
+    &self.revisions().flat
   }
 
-  fn depth(&self) -> usize {
+  /// The call depth of the frame, and the limit.
+  pub(crate) fn depth(&self) -> usize {
     self.depth
   }
 
-  fn failed_in(&self, pc: usize, meter: &crate::compose_time::Meter) {
-    let code = self.arena().get(self.h).expect("live frame").code.clone();
-    record(meter, Location::Frame(code, pc as u32));
+  pub(crate) fn max_depth(&self) -> usize {
+    self.max_depth
   }
 
-  fn site_ready(&self, site: usize) -> bool {
-    let Some((_, child, body, _)) = self.callee(site) else {
-      return false;
-    };
-    if body.vm_leaf {
-      return true;
+  fn frame(&self) -> &Frame {
+    // SAFETY: the step that created this value holds `&mut Engine` for the
+    // whole run, which reaches frames only through these calls.
+    unsafe { &*self.frames }.get(self.h).expect("live frame")
+  }
+
+  /// The call at instruction `site` of the frame's flow.
+  pub(crate) fn call(&self, site: usize) -> &CallCompiled {
+    let flow = self.frame().flow();
+    match flow.nodes[flow.node_at(site)].control() {
+      Some(Control::Call(call)) => call,
+      _ => unreachable!("a call site"),
     }
-    let calls = EngineCalls {
-      frames: self.frames,
-      h: child,
-      revision: self.revision,
-      max_depth: self.max_depth,
-      depth: self.depth + 1,
+  }
+
+  /// The body in the mesh's image that the call at instruction `site`
+  /// runs, resolved with everything below it once per site and reload;
+  /// `None` when the call runs on frames.
+  pub(crate) fn link(&self, site: usize) -> Option<usize> {
+    let flat = self.flat();
+    let body = if flat.off.get() {
+      None
+    } else {
+      self.resolve(site)
     };
-    crate::inline::vm_ready(&body.flow.code, &calls)
+    let count = if body.is_some() {
+      &flat.entered
+    } else {
+      &flat.refused
+    };
+    count.set(count.get() + 1);
+    body
+  }
+
+  fn resolve(&self, site: usize) -> Option<usize> {
+    let (revisions, flat) = (self.revisions(), self.flat());
+    // SAFETY: as `frame`.
+    let frames = unsafe { &*self.frames };
+    let frame = frames.get(self.h).expect("live frame");
+    let node = frame.flow().node_at(site);
+    let State::Control(c) = &frame.states[node] else {
+      unreachable!("a call site is a composite")
+    };
+    let call = self.call(site);
+    let table = flat.table()?;
+    if let CallTarget::Lazy { .. } = &call.target {
+      // A group entered before a reload keeps its own table, and runs on
+      // frames to its end.
+      let group = frame.scope.and_then(|s| frames.get(s)?.invocation.as_ref());
+      if group.is_some_and(|i| !Arc::ptr_eq(&i.table, table)) {
+        return None;
+      }
+    }
+    if let Some(body) = flat.remembered(c.linked) {
+      return Some(body);
+    }
+    let entry = match &call.target {
+      CallTarget::Lazy { key, .. } => table.get(key)?.clone(),
+      CallTarget::Direct(direct) => super::flat::selected(direct, revisions)?,
+    };
+    let (body, linked) = flat.link(entry, revisions)?;
+    // SAFETY: as `frame`; no other reference into the arena is used after.
+    let frames = unsafe { &mut *self.frames };
+    let State::Control(c) = &mut frames.get_mut(self.h)?.states[node] else {
+      unreachable!("a call site is a composite")
+    };
+    c.linked = linked;
+    Some(body)
   }
 }
 

@@ -121,7 +121,8 @@ impl<'a> Lexer<'a> {
   /// Like [`Lexer::tokenize`], with the indices of the tokens a `?` follows
   /// (sorted): the last segment of a lenient path (`t.a?`, `.0?`).
   pub fn tokenize_marked(mut self) -> (Vec<Token>, Vec<Problem>, Vec<usize>) {
-    let mut tokens: Vec<Token> = Vec::new();
+    // A token takes three bytes of text or more, mostly.
+    let mut tokens: Vec<Token> = Vec::with_capacity((self.end - self.pos) / 3);
     loop {
       let spaced = self.skip_trivia();
       let start = self.pos;

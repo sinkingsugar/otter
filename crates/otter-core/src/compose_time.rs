@@ -10,9 +10,8 @@
 //! each value's size, checked before it is allocated or traversed, and a
 //! limit on the result's size. Since every allocation is charged by its
 //! size, everything an evaluation allocates together is bounded by its fuel.
-//! Runtime code never meters: the VM's metered form is a separate
-//! instantiation ([`crate::inline::VmCalls::METERED`]) and the engine checks
-//! one `Option` per step.
+//! Runtime code never meters: its VM counts down from a portion that never
+//! ends (`crate::vm`), and the engine checks one `Option` per step.
 //!
 //! A mesh can be driven under the same meter at run time ([`Budget`],
 //! `Mesh::tick_budgeted`): fuel, and a cancellation flag and deadline
@@ -230,14 +229,14 @@ impl Meter {
 
   /// Spends `units` of fuel; past the budget, every further charge fails
   /// too, so nothing that catches the error can keep the evaluation going.
+  /// As `step`, for more than one unit: a budgeted run that passes its next
+  /// check here has it here, and one out of fuel says so as a run does, not
+  /// as compose does (Astra, 4e7b450).
   pub fn charge(&self, units: u64) -> Result<()> {
     let used = self.fuel.get().saturating_add(units);
     self.fuel.set(used);
-    if used > self.limits.fuel {
-      return Err(budget(format!(
-        "the evaluation ran out of fuel (limit {})",
-        self.limits.fuel
-      )));
+    if used > self.stop.get() {
+      return self.stopped(used);
     }
     Ok(())
   }
@@ -258,23 +257,59 @@ impl Meter {
     Ok(())
   }
 
-  /// Past `stop`: out of fuel, or a budgeted run's check: cancelled, or
-  /// past its deadline.
+  /// What a run of the VM may spend before it asks again: the fuel spent
+  /// so far, and up to where. The VM counts by itself in between.
+  pub(crate) fn portion(&self) -> (u64, u64) {
+    (self.fuel.get(), self.stop.get().min(1 << 60))
+  }
+
+  /// Whether nothing comes after the portion that ends at `stop`: the limit
+  /// ends it. Not asked of `self.stop`, which a charge of many units may
+  /// have moved on since (`stopped`).
+  pub(crate) fn is_last(&self, stop: u64) -> bool {
+    stop >= self.limits.fuel
+  }
+
+  /// The end of the next portion, once `used` is spent: at least `least`
+  /// more, or up to the limit. Between two portions a budgeted run looks at
+  /// its cancellation flag and deadline.
   #[cold]
-  #[inline(never)]
-  fn stopped(&self, used: u64) -> Result<()> {
-    if used > self.limits.fuel {
-      if self.interrupt.is_some() {
-        return Err(out_of_fuel(self.limits.fuel));
-      }
-      return Err(budget(format!(
-        "the evaluation ran out of fuel (limit {})",
-        self.limits.fuel
-      )));
+  pub(crate) fn next_portion(&self, used: u64, least: u64) -> Result<u64> {
+    self.fuel.set(used);
+    let next = used.saturating_add(INTERRUPT_EVERY.max(least));
+    self.stop.set(next.min(self.limits.fuel));
+    self.interrupted()?;
+    Ok(self.portion().1)
+  }
+
+  /// The VM has spent `used` in all.
+  pub(crate) fn spent(&self, used: u64) {
+    self.fuel.set(used);
+  }
+
+  /// The limit is reached before the next unit.
+  #[cold]
+  pub(crate) fn exhausted(&self) -> Error {
+    self.fuel.set(self.limits.fuel.saturating_add(1));
+    self.out_of_fuel()
+  }
+
+  fn out_of_fuel(&self) -> Error {
+    if self.interrupt.is_some() {
+      return out_of_fuel(self.limits.fuel);
     }
-    self
-      .stop
-      .set(used.saturating_add(INTERRUPT_EVERY).min(self.limits.fuel));
+    budget(format!(
+      "the evaluation ran out of fuel (limit {})",
+      self.limits.fuel
+    ))
+  }
+
+  /// Whether this meters a budgeted run, not a compose-time evaluation.
+  pub(crate) fn at_run_time(&self) -> bool {
+    self.interrupt.is_some()
+  }
+
+  fn interrupted(&self) -> Result<()> {
     if let Some(interrupt) = &self.interrupt
       && (interrupt.cancel.as_ref().is_some_and(|c| c.is_cancelled())
         || interrupt.deadline.is_some_and(|d| Instant::now() >= d))
@@ -282,6 +317,20 @@ impl Meter {
       return Err(Error::Cancelled);
     }
     Ok(())
+  }
+
+  /// Past `stop`: out of fuel, or a budgeted run's check: cancelled, or
+  /// past its deadline.
+  #[cold]
+  #[inline(never)]
+  fn stopped(&self, used: u64) -> Result<()> {
+    if used > self.limits.fuel {
+      return Err(self.out_of_fuel());
+    }
+    self
+      .stop
+      .set(used.saturating_add(INTERRUPT_EVERY).min(self.limits.fuel));
+    self.interrupted()
   }
 
   /// `bytes` are about to be allocated for a value: they must be within the
@@ -310,6 +359,18 @@ impl Meter {
     }
     self.largest.set(self.largest.get().max(bytes));
     Ok(())
+  }
+
+  /// A value grows by `added` bytes to `whole`: in place, or, when something
+  /// else holds it (`shared`), in a copy of all of it. At run time only what
+  /// is added counts either way, so that what a program spends does not
+  /// depend on who else holds its values.
+  pub fn grow(&self, whole: usize, added: usize, shared: bool) -> Result<()> {
+    if shared && self.interrupt.is_none() {
+      return self.allocate(whole);
+    }
+    self.admit(whole)?;
+    self.charge(added as u64)
   }
 
   /// A value a shard is about to read through (compare, print): measured
@@ -503,7 +564,7 @@ static SAFE: &[(&ShardType, u32)] = {
     (&CONST, 1),
     (&VAR, 1),
     (&BIND, 1),
-    (&UPDATE, 1),
+    (&UPDATE, 2),
     (&GET, 1),
     (&INC, 1),
     (&ADD, 1),
@@ -662,6 +723,39 @@ mod tests {
       shared = Var::from_seq(Arc::new(vec![shared.clone(), shared]));
     }
     assert_eq!(text_size(&shared, 1000), None);
+  }
+
+  /// Many units at once, past the next check of a budgeted run and past its
+  /// limit: the check happens, and running out is the run's, not compose's
+  /// (Astra, 4e7b450).
+  #[test]
+  fn a_bulk_charge_is_checked_like_single_units() {
+    let cancel = crate::CancelToken::default();
+    let budget = Budget {
+      fuel: Some(20_000),
+      cancel: Some(cancel.clone()),
+      ..Default::default()
+    };
+    let meter = Meter::runtime(&budget);
+    meter.charge(10_000).expect("within the budget");
+    let Err(Error::Diagnostic(d)) = meter.charge(10_001) else {
+      panic!("past the budget");
+    };
+    assert_eq!((d.code, d.phase), ("out-of-fuel", Phase::Activate));
+    let meter = Meter::runtime(&budget);
+    cancel.cancel();
+    assert!(matches!(meter.charge(10_000), Err(Error::Cancelled)));
+    // The same through the VM's portions.
+    let meter = Meter::runtime(&budget);
+    assert!(matches!(meter.next_portion(4096, 1), Err(Error::Cancelled)));
+    let evaluation = Meter::new(EvalLimits {
+      fuel: 10,
+      ..EvalLimits::default()
+    });
+    let Err(Error::Diagnostic(d)) = evaluation.charge(11) else {
+      panic!("past the limit");
+    };
+    assert_eq!(d.code, "expansion-budget");
   }
 
   #[test]

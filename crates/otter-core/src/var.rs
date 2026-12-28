@@ -451,10 +451,12 @@ impl StructTables {
         }),
         TableRepr::Map(entries) => {
           let shape = Shape::new(entries.iter().map(|(k, _)| k.clone()));
-          let values: Vec<Var> = entries
-            .iter()
-            .map(|(_, v)| self.convert(v).unwrap_or_else(|| v.clone()))
-            .collect();
+          let mut values = Vec::with_capacity(entries.len());
+          values.extend(
+            entries
+              .iter()
+              .map(|(_, v)| self.convert(v).unwrap_or_else(|| v.clone())),
+          );
           Some(Var::from_table(Table::with_shape(shape, values)))
         }
       },
@@ -521,11 +523,9 @@ impl Types {
           Type::fixed_table_of(*shape, slots)
         }
         TableRepr::Map(entries) => {
-          let entries: Vec<(Arc<str>, Type)> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), self.of(v)))
-            .collect();
-          Type::fixed_table(entries)
+          let mut types = Vec::with_capacity(entries.len());
+          types.extend(entries.iter().map(|(k, v)| (k.clone(), self.of(v))));
+          Type::fixed_table(types)
         }
       },
       _ => unreachable!("only sequences and tables have storage"),
@@ -567,12 +567,162 @@ pub struct Table(TableRepr);
 #[derive(Clone)]
 enum TableRepr {
   Struct { shape: Shape, slots: Arc<[Var]> },
-  Map(Arc<Vec<(Arc<str>, Var)>>),
+  Map(Arc<Entries>),
+}
+
+type Entry = (Arc<str>, Var);
+
+/// A map table's entries, sorted by key, in runs of at most `RUN` once keys
+/// are added one by one (`insert`): the first, which is all there is of a
+/// small table, and the rest, none empty. So adding a key moves one run and
+/// not every entry after it.
+#[derive(Clone, Default)]
+struct Entries {
+  first: Vec<Entry>,
+  rest: Vec<Vec<Entry>>,
+}
+
+const RUN: usize = 128;
+
+/// The contents of table storage nothing else holds. One load where
+/// `Arc::get_mut` takes a lock, for the weak references it allows for:
+/// table storage is private to this module, which makes none.
+#[inline(always)]
+fn sole<T: ?Sized>(storage: &mut Arc<T>) -> Option<&mut T> {
+  if Arc::strong_count(storage) != 1 {
+    return None;
+  }
+  // What the last other holder did before it let go is seen from here on.
+  std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+  // SAFETY: this is the only reference, strong or weak, and it is borrowed
+  // for as long as the contents are.
+  Some(unsafe { &mut *Arc::as_ptr(storage).cast_mut() })
+}
+
+fn sole_or_copied(entries: &mut Arc<Entries>) -> &mut Entries {
+  if sole(entries).is_none() {
+    *entries = Arc::new((**entries).clone());
+  }
+  sole(entries).expect("just copied")
+}
+
+type Runs<'a> = std::iter::Chain<std::iter::Once<&'a Vec<Entry>>, std::slice::Iter<'a, Vec<Entry>>>;
+
+/// Every entry in key order, and how many are left.
+struct EntriesIter<'a> {
+  entries: std::iter::Flatten<Runs<'a>>,
+  left: usize,
+}
+
+impl<'a> Iterator for EntriesIter<'a> {
+  type Item = &'a Entry;
+
+  #[inline]
+  fn next(&mut self) -> Option<&'a Entry> {
+    self.left = self.left.saturating_sub(1);
+    self.entries.next()
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.left, Some(self.left))
+  }
+}
+
+impl DoubleEndedIterator for EntriesIter<'_> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.left = self.left.saturating_sub(1);
+    self.entries.next_back()
+  }
+}
+
+impl Entries {
+  fn iter(&self) -> EntriesIter<'_> {
+    EntriesIter {
+      entries: self.runs().flatten(),
+      left: self.len(),
+    }
+  }
+
+  fn runs(&self) -> Runs<'_> {
+    std::iter::once(&self.first).chain(&self.rest)
+  }
+
+  fn run(&self, run: usize) -> &Vec<Entry> {
+    match run {
+      0 => &self.first,
+      run => &self.rest[run - 1],
+    }
+  }
+
+  fn run_mut(&mut self, run: usize) -> &mut Vec<Entry> {
+    match run {
+      0 => &mut self.first,
+      run => &mut self.rest[run - 1],
+    }
+  }
+
+  fn len(&self) -> usize {
+    self.first.len() + self.rest.iter().map(Vec::len).sum::<usize>()
+  }
+
+  /// The run and the place in it of `key`, or where it would go.
+  fn find(&self, key: &str) -> std::result::Result<(usize, usize), (usize, usize)> {
+    let run = self.rest.partition_point(|run| *run[0].0 <= *key);
+    match search(self.run(run), key) {
+      Ok(i) => Ok((run, i)),
+      Err(i) => Err((run, i)),
+    }
+  }
+
+  /// The run and the place in it of entry `index`.
+  fn place(&self, mut index: usize) -> Option<(usize, usize)> {
+    for (n, run) in self.runs().enumerate() {
+      if index < run.len() {
+        return Some((n, index));
+      }
+      index -= run.len();
+    }
+    None
+  }
+
+  #[inline]
+  fn nth(&self, index: usize) -> Option<&Entry> {
+    if self.rest.is_empty() {
+      return self.first.get(index);
+    }
+    let (run, i) = self.place(index)?;
+    Some(&self.run(run)[i])
+  }
+
+  fn insert(&mut self, key: &Arc<str>, value: Var) {
+    match self.find(key) {
+      Ok((run, i)) => self.run_mut(run)[i].1 = value,
+      Err((run, i)) => {
+        self.run_mut(run).insert(i, (key.clone(), value));
+        if self.run(run).len() > RUN {
+          // In halves of a full run: a table built whole may be one long run.
+          let mut whole = std::mem::take(self.run_mut(run)).into_iter();
+          let mut runs = Vec::with_capacity(whole.len() / (RUN / 2) + 1);
+          loop {
+            let mut half = Vec::with_capacity(RUN + 1);
+            half.extend(whole.by_ref().take(RUN / 2));
+            if half.is_empty() {
+              break;
+            }
+            runs.push(half);
+          }
+          *self.run_mut(run) = runs.remove(0);
+          self.rest.splice(run..run, runs);
+        }
+      }
+    }
+  }
 }
 
 impl Default for Table {
   fn default() -> Table {
-    Table::of(TableRepr::Map(Arc::new(Vec::new())))
+    Table::of(TableRepr::Map(Arc::default()))
   }
 }
 
@@ -689,7 +839,10 @@ impl Table {
   pub fn into_builder(self) -> TableBuilder {
     TableBuilder(match self.0 {
       TableRepr::Map(entries) => {
-        Arc::try_unwrap(entries).unwrap_or_else(|shared| (*shared).clone())
+        let entries = Arc::unwrap_or_clone(entries);
+        let mut all = entries.first;
+        all.extend(entries.rest.into_iter().flatten());
+        all
       }
       TableRepr::Struct { shape, slots } => shape
         .keys()
@@ -721,8 +874,8 @@ impl Table {
         Some(i) => Some(&slots[i]),
         None => None,
       },
-      TableRepr::Map(entries) => match search(entries, key) {
-        Ok(i) => Some(&entries[i].1),
+      TableRepr::Map(entries) => match entries.find(key) {
+        Ok((run, i)) => Some(&entries.run(run)[i].1),
         Err(_) => None,
       },
     }
@@ -736,7 +889,7 @@ impl Table {
   pub fn slot(&self, index: usize) -> Option<&Var> {
     match &self.0 {
       TableRepr::Struct { slots, .. } => slots.get(index),
-      TableRepr::Map(entries) => match entries.get(index) {
+      TableRepr::Map(entries) => match entries.nth(index) {
         Some((_, v)) => Some(v),
         None => None,
       },
@@ -747,7 +900,7 @@ impl Table {
   pub fn key_at(&self, index: usize) -> Option<&Arc<str>> {
     match &self.0 {
       TableRepr::Struct { shape, .. } => shape.keys().get(index),
-      TableRepr::Map(entries) => entries.get(index).map(|(k, _)| k),
+      TableRepr::Map(entries) => entries.nth(index).map(|(k, _)| k),
     }
   }
 
@@ -787,13 +940,60 @@ impl Table {
   /// for a constructor to overwrite in place (docs/values-and-types.md §7).
   pub(crate) fn unique_slots(&mut self, shape: Shape) -> Option<&mut [Var]> {
     match &mut self.0 {
-      TableRepr::Struct { shape: s, slots } if *s == shape => Arc::get_mut(slots),
+      TableRepr::Struct { shape: s, slots } if *s == shape => sole(slots),
       _ => None,
     }
   }
 
-  fn from_sorted(entries: Vec<(Arc<str>, Var)>) -> Table {
-    Table::of(TableRepr::Map(Arc::new(entries)))
+  fn from_sorted(entries: Vec<Entry>) -> Table {
+    Table::of(TableRepr::Map(Arc::new(Entries {
+      first: entries,
+      rest: Vec::new(),
+    })))
+  }
+
+  /// Whether another table holds the same storage: changing this one copies
+  /// it first.
+  pub(crate) fn is_shared(&self) -> bool {
+    self.storage().1
+  }
+
+  /// The value at `index` in key order, to change; the storage is copied
+  /// first when it is shared.
+  #[inline]
+  pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut Var> {
+    match &mut self.0 {
+      TableRepr::Struct { slots, .. } => {
+        if sole(slots).is_none() {
+          *slots = slots.iter().cloned().collect();
+        }
+        sole(slots).expect("just copied").get_mut(index)
+      }
+      TableRepr::Map(entries) => {
+        let (run, i) = entries.place(index)?;
+        Some(&mut sole_or_copied(entries).run_mut(run)[i].1)
+      }
+    }
+  }
+
+  /// Sets the value at `key`, adding the key if the table has none; the
+  /// storage is copied first when it is shared. A struct table that gets a
+  /// new key becomes a map.
+  pub(crate) fn set(&mut self, key: &Arc<str>, value: Var) {
+    if let TableRepr::Struct { shape, slots } = &self.0 {
+      if let Some(i) = shape.index_of(key) {
+        *self.slot_mut(i).expect("a slot per key") = value;
+        return;
+      }
+      let first = shape.keys().iter().cloned().zip(slots.iter().cloned());
+      let first = first.collect();
+      let rest = Vec::new();
+      self.0 = TableRepr::Map(Arc::new(Entries { first, rest }));
+    }
+    let TableRepr::Map(entries) = &mut self.0 else {
+      unreachable!("just made one")
+    };
+    sole_or_copied(entries).insert(key, value);
   }
 }
 
@@ -802,7 +1002,7 @@ pub struct Iter<'a>(IterRepr<'a>);
 
 enum IterRepr<'a> {
   Struct(std::iter::Zip<std::slice::Iter<'a, Arc<str>>, std::slice::Iter<'a, Var>>),
-  Map(std::slice::Iter<'a, (Arc<str>, Var)>),
+  Map(EntriesIter<'a>),
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -1058,6 +1258,82 @@ impl Var {
   }
 }
 
+/// A text of its own written by `write`, in one allocation of the right
+/// size: it is put together in a buffer the thread keeps.
+pub(crate) fn build_text<E>(
+  write: impl FnOnce(&mut String) -> std::result::Result<(), E>,
+) -> std::result::Result<Var, E> {
+  thread_local! {
+    static BUFFER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+  }
+  /// A larger one is not kept.
+  const KEPT: usize = 1 << 14;
+  // Taken, so that a `write` that builds another text has its own.
+  let mut buffer = BUFFER.take();
+  buffer.clear();
+  let written = write(&mut buffer);
+  let text = written.map(|()| Var::string(&buffer));
+  if buffer.capacity() <= KEPT {
+    BUFFER.set(buffer);
+  }
+  text
+}
+
+/// Two texts as one, or two byte strings, copied once: put together first
+/// and then moved into shared storage, a text that grows piece by piece
+/// took a fifth longer.
+pub(crate) fn concat_bytes(first: &[u8], second: &[u8]) -> Arc<[u8]> {
+  let mut both = Arc::<[u8]>::new_uninit_slice(first.len() + second.len());
+  let to = Arc::get_mut(&mut both).expect("just allocated");
+  let (a, b) = to.split_at_mut(first.len());
+  a.write_copy_of_slice(first);
+  b.write_copy_of_slice(second);
+  // SAFETY: the two halves are all of it, and each was written whole.
+  unsafe { both.assume_init() }
+}
+
+pub(crate) fn concat_text(first: &str, second: &str) -> Arc<str> {
+  let both = concat_bytes(first.as_bytes(), second.as_bytes());
+  // SAFETY: two texts in a row are one; `str` is laid out as its bytes, which
+  // is how the standard library converts these too.
+  unsafe { Arc::from_raw(Arc::into_raw(both) as *const str) }
+}
+
+/// An Int's decimal text, without an allocation.
+pub(crate) struct Decimal {
+  digits: [u8; 20],
+  start: u8,
+}
+
+impl Decimal {
+  pub(crate) fn new(n: i64) -> Decimal {
+    let mut out = Decimal {
+      digits: [0; 20],
+      start: 20,
+    };
+    let mut rest = n.unsigned_abs();
+    loop {
+      out.start -= 1;
+      out.digits[out.start as usize] = b'0' + (rest % 10) as u8;
+      rest /= 10;
+      if rest == 0 {
+        break;
+      }
+    }
+    if n < 0 {
+      out.start -= 1;
+      out.digits[out.start as usize] = b'-';
+    }
+    out
+  }
+
+  pub(crate) fn as_str(&self) -> &str {
+    // SAFETY: only ASCII digits and a sign are written from `start` on.
+    // Checking it made conversions and texts a tenth slower.
+    unsafe { std::str::from_utf8_unchecked(&self.digits[self.start as usize..]) }
+  }
+}
+
 /// A float as human text: the shortest form that reads back as the same
 /// value (`3.14159265358`, `6416.2715`, `0.1`), whole numbers without `.0`
 /// (`3`, `-0`), exponent form only when very large or small (`1e20`).
@@ -1074,11 +1350,11 @@ fn float_text(f: f64, out: &mut String) {
   };
 }
 
-fn write_text(v: &Var, out: &mut String) {
+pub(crate) fn write_text(v: &Var, out: &mut String) {
   match v {
     Var::None => out.push_str("none"),
     Var::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    Var::Int(i) => out.push_str(&i.to_string()),
+    Var::Int(i) => out.push_str(Decimal::new(*i).as_str()),
     Var::Float(f) => float_text(*f, out),
     Var::Float2(c) => vector(out, "@f2(", c.iter().map(|x| shortest(*x))),
     Var::Float3(c) => vector(out, "@f3(", c.iter().map(|x| shortest(*x))),
@@ -1416,24 +1692,18 @@ fn copy_slow(value: &Var) -> Var {
 
 /// `*slot = value.clone()` when either owns storage (the caller tested
 /// that): the copy, then the old value released, with the references
-/// counted in place. The VM's heap `Set` (`inline::copy_into`).
+/// counted in place. The VM's heap `Set` (`vm::copy_into`).
+///
+/// # Safety
+/// Both are a value nothing else changes meanwhile. `value` may be part of
+/// what `slot` holds, and go with it: so these are no references.
 #[inline(always)]
-pub(crate) fn assign_copy_owning(slot: &mut Var, value: &Var) {
-  let copied = clone_value(value);
-  drop_value(std::mem::replace(slot, copied));
-}
-
-/// `*slot = value.clone()`, with the references counted in place: the
-/// slow tier's `Set` (`inline::slow_op`; plain values are copied by `run`
-/// itself).
-#[inline(always)]
-pub(crate) fn assign_copy(slot: &mut Var, value: &Var) {
-  if slot.is_plain() && value.is_plain() {
-    // SAFETY: neither owns anything; the bits are a whole value.
-    unsafe { std::ptr::write(slot, std::ptr::read(value)) }
-  } else {
-    let copied = clone_value(value);
-    drop_value(std::mem::replace(slot, copied));
+pub(crate) unsafe fn assign_copy_owning(slot: *mut Var, value: *const Var) {
+  // SAFETY: the caller's; the read of `value` ends before anything is
+  // released.
+  unsafe {
+    let copied = clone_value(&*value);
+    drop_value(std::mem::replace(&mut *slot, copied));
   }
 }
 
@@ -1520,24 +1790,92 @@ mod tests {
       &original[5],
       &Var::Int(3),
     ] {
-      assign_copy(&mut slot, value);
+      // SAFETY: two values of the test, and nothing else reaches them.
+      unsafe { assign_copy_owning(&mut slot, value) };
       assert_eq!(&slot, value);
     }
     assert_eq!(Arc::strong_count(&text), 3);
     assert_eq!(Arc::strong_count(&inner), 3);
     assert_eq!(Arc::strong_count(&bytes), 3);
-    assign_copy(&mut slot, &original[0]);
+    // SAFETY: two values of the test, and nothing else reaches them.
+    unsafe { assign_copy_owning(&mut slot, &original[0]) };
     assert_eq!(Arc::strong_count(&text), 4);
     // Over itself (the VM skips this, `Set` of a slot's own value) and onto
     // a copy of the same storage.
     let same = slot.clone();
-    assign_copy(&mut slot, &same);
+    // SAFETY: two values of the test, and nothing else reaches them.
+    unsafe { assign_copy_owning(&mut slot, &same) };
     assert_eq!(Arc::strong_count(&text), 5);
     drop((slot, same, shared, original));
     assert_eq!(Arc::strong_count(&text), 1);
     assert_eq!(Arc::strong_count(&inner), 1);
     assert_eq!(Arc::strong_count(&bytes), 1);
     drop((map, fixed));
+  }
+
+  /// A map table grown key by key against a sorted list: whatever order the
+  /// keys come in, through every way to read it, and shared copies kept.
+  #[test]
+  fn a_table_grown_by_key_stays_sorted() {
+    let count = if cfg!(miri) { 300 } else { 3000 };
+    let orders: [fn(usize) -> usize; 3] = [|i| i, |i| 9999 - i, |i| i * 7919 % 10007];
+    for order in orders {
+      let mut table = Table::new();
+      let mut model = std::collections::BTreeMap::new();
+      let mut kept = None;
+      for i in 0..count {
+        // Every third sets a key that is there.
+        let key = format!("k{:05}", order(if i % 3 == 2 { i / 2 } else { i }));
+        table.set(&Arc::from(&*key), Var::Int(i as i64));
+        model.insert(key, i as i64);
+        if i == count / 2 {
+          kept = Some((table.clone(), model.clone()));
+        }
+      }
+      for (table, model) in [(table, model), kept.expect("halfway")] {
+        assert_eq!(table.len(), model.len());
+        assert_eq!(table.iter().len(), model.len());
+        let same = |((k, v), (l, w)): ((&str, &Var), (&String, &i64))| k == l && *v == Var::Int(*w);
+        assert!(table.iter().zip(&model).all(same));
+        assert!(table.iter().rev().zip(model.iter().rev()).all(same));
+        for (i, (key, n)) in model.iter().enumerate() {
+          assert_eq!(table.get(key), Some(&Var::Int(*n)));
+          assert_eq!(table.key_at(i).map(|k| &**k), Some(&**key));
+          assert_eq!(table.slot(i), Some(&Var::Int(*n)));
+        }
+        assert_eq!((table.get("none"), table.slot(model.len())), (None, None));
+        let rebuilt: Table = model.iter().map(|(k, n)| (&**k, Var::Int(*n))).collect();
+        assert_eq!(rebuilt, table);
+        assert_eq!(table.into_builder().build(), rebuilt);
+      }
+    }
+    // A table built whole, longer than a run, then grown.
+    let mut long: Table = (0..999).map(|i| (format!("{i:04}"), Var::Int(i))).collect();
+    long.set(&Arc::from("0500x"), Var::None);
+    assert_eq!(
+      (long.len(), long.key_at(501).map(|k| &**k)),
+      (1000, Some("0500x"))
+    );
+  }
+
+  #[test]
+  fn decimals_are_the_standard_ones() {
+    for n in [
+      0,
+      1,
+      -1,
+      9,
+      10,
+      -10,
+      99,
+      100,
+      12345,
+      i64::MAX,
+      i64::MIN,
+      i64::MIN + 1,
+    ] {
+      assert_eq!(Decimal::new(n).as_str(), n.to_string());
+    }
   }
 
   #[test]

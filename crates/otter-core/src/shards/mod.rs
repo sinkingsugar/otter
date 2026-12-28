@@ -86,6 +86,32 @@ pub static RETURN: ShardType = leaf_type::<leaf::Return>();
 /// ([`ShardDef::call`]); not in the catalog, never written by name.
 pub static CALL: ShardType = ShardType::new(CALL_DESC).implemented_by::<sl::Call>();
 
+/// Whether the VM may activate shards of this type itself
+/// (`inline::LeafCall`): one of this crate's, without effects or a
+/// lifetime of its own, that always outputs a value. A host's shard never
+/// is, whatever it declares. Asked for every node compose builds, so the
+/// list is searched by address.
+pub(crate) fn runs_in_vm(ty: &ShardType) -> bool {
+  static SORTED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+  let address = |ty: &ShardType| std::ptr::from_ref(ty) as usize;
+  let sorted = SORTED.get_or_init(|| {
+    let mut sorted: Vec<usize> = CATALOG
+      .iter()
+      .filter(|ty| {
+        ty.desc.effects == crate::signature::Effects::NONE
+          && ty.desc.lifetime == crate::signature::Lifetime::Stateless
+          && ![&values::STOP, &RETURN]
+            .iter()
+            .any(|exit| address(exit) == address(ty))
+      })
+      .map(|ty| address(ty))
+      .collect();
+    sorted.sort_unstable();
+    sorted
+  });
+  sorted.binary_search(&address(ty)).is_ok()
+}
+
 /// Every shard type in this crate, for building a [`crate::Catalog`].
 pub static CATALOG: &[&ShardType] = &[
   &CONST,
@@ -555,9 +581,15 @@ pub const VAR_DESC: ShardDesc = ShardDesc {
 pub(crate) fn compose_var(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<Binding>> {
   check_declaration(args, ctx, "Var")?;
   let input = ctx.input();
+  // `{}` has no keys to be fixed: the variable starts an open table, as `[]`
+  // starts a sequence of anything (Gemini, fa6c6a6).
+  let ty = match input.desc() {
+    TypeDesc::Table(t) if t.is_fixed() && t.keys.is_empty() => Type::any_table(),
+    _ => input,
+  };
   Ok(Composed {
     compiled: ctx
-      .declare_local(variable(args, "variable"), input, true)
+      .declare_local(variable(args, "variable"), ty, true)
       .binding,
     output: input,
   })
@@ -595,9 +627,7 @@ pub(crate) fn compose_bind(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Comp
   // `%` names are frontend temporaries (source cannot name them): each
   // occurrence declares a fresh slot.
   Ok(Composed {
-    compiled: ctx
-      .declare_local(variable(args, "variable"), input, false)
-      .binding,
+    compiled: ctx.bind_input(variable(args, "variable")).binding,
     output: input,
   })
 }
@@ -677,20 +707,33 @@ pub(crate) fn compose_keep(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Comp
   })
 }
 
-pub static UPDATE_PARAMS: &[ParamDecl] = &[decl(
-  "variable",
-  crate::shard_doc!("The existing mutable variable to assign."),
-  Forms::VARIABLE,
-  NONE_TYPES,
-  Requirement::Required,
-)];
+pub static UPDATE_PARAMS: &[ParamDecl] = &[
+  decl(
+    "variable",
+    crate::shard_doc!("The existing mutable variable to assign."),
+    Forms::VARIABLE,
+    NONE_TYPES,
+    Requirement::Required,
+  ),
+  decl(
+    "key",
+    crate::shard_doc!(
+      "Set this key of the table the variable holds: a String literal or variable."
+    ),
+    Forms::LITERAL.or(Forms::VARIABLE),
+    &[TypeName::String],
+    Requirement::Optional,
+  ),
+];
 
 pub const UPDATE_DESC: ShardDesc = ShardDesc {
   name: "Update",
-  version: 1,
-  summary: crate::shard_doc!("Assigns the input to an existing mutable variable."),
+  version: 2,
+  summary: crate::shard_doc!(
+    "Assigns the input to an existing mutable variable, or to a key of the table it holds."
+  ),
   help: crate::shard_doc!(
-    "`variable` must be declared (with Var, Keep or as a mesh variable), be mutable and have the input's type. Passes its input through."
+    "`variable` must be declared (with Var, Keep or as a mesh variable), be mutable and have the input's type. With a key (`x | Update(t \"a\")`), the variable holds a table and the input becomes the value at that key: on a fixed table a literal key it has, with that key's type; on an open one (`{} | Var(t)`) any key, added when missing. The other names of the same table keep what they had. Passes its input through."
   ),
   params: Params::Declared(UPDATE_PARAMS),
   input: InputDesc::Any,
@@ -702,26 +745,98 @@ pub const UPDATE_DESC: ShardDesc = ShardDesc {
 };
 
 /// `Update`: assigns the input to an existing mutable variable.
-pub(crate) fn compose_update(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<Binding>> {
+pub(crate) fn compose_update(
+  args: &Args,
+  ctx: &mut ComposeCtx<'_>,
+) -> Result<Composed<leaf::UpdateCode>> {
   let name = variable(args, "variable");
   let input = ctx.input();
   let info = assignable(args, ctx, "Update")?;
-  if !info.ty.accepts(input) {
-    return Err(param_error(
+  let mismatch = |param: &str, message: String| {
+    param_error(
       args,
       "Update",
-      "variable",
+      param,
       "compose-error",
       "variable-type-mismatch",
-      format!("{name} is {}, cannot assign {input}", info.ty),
-    ));
-  }
+      message,
+    )
+  };
+  let compiled = match Operand::compose_optional_arg(args, "key", "Update", ctx)? {
+    None => {
+      if !info.ty.accepts(input) {
+        let message = format!("{name} is {}, cannot assign {input}", info.ty);
+        return Err(mismatch("variable", message));
+      }
+      leaf::UpdateCode::Whole(info.binding)
+    }
+    Some((key, _)) => {
+      ctx.read_var(name, "Update")?;
+      let literal = match &key {
+        Operand::Const(Var::String(k)) => Some(&***k),
+        _ => None,
+      };
+      let table = match info.ty.desc() {
+        TypeDesc::Table(table) => Some(table),
+        TypeDesc::Any => None,
+        _ => {
+          let message = format!("{name} is {}, not a table", info.ty);
+          return Err(mismatch("variable", message));
+        }
+      };
+      // The keys it may be: the literal one, or any there is.
+      let known = |t: &'static crate::types::TableType| {
+        let named = move |(k, _): &&(Arc<str>, Type)| literal.is_none_or(|l| l == &**k);
+        t.keys.iter().filter(named)
+      };
+      let mut slot = None;
+      if let Some(t) = table {
+        let has = literal.and_then(|l| t.keys.iter().position(|(k, _)| &**k == l));
+        if t.is_fixed() && has.is_none() {
+          let keys: Vec<String> = t.keys.iter().map(|(k, _)| k.to_string()).collect();
+          let message = match literal {
+            Some(l) => format!("{} has no key `{l}` (keys: {})", info.ty, keys.join(", ")),
+            None => format!(
+              "{name} is {}, whose keys are fixed: name the key, or start from an open table (`{{}} | Var({name})`)",
+              info.ty
+            ),
+          };
+          let code = if literal.is_some() {
+            "unknown-key"
+          } else {
+            "variable-type-mismatch"
+          };
+          let mut err = param_error(args, "Update", "key", "compose-error", code, message);
+          if let (Error::Diagnostic(d), Some(l)) = (&mut err, literal) {
+            d.did_you_mean = crate::diagnostic::closest(l, keys, 3);
+          }
+          return Err(err);
+        }
+        slot = has.filter(|_| t.is_fixed());
+        let rest = t.rest.filter(|_| has.is_none());
+        let refuses = |ty: &Type| !ty.accepts(input);
+        if let Some(ty) = known(t)
+          .map(|(_, ty)| *ty)
+          .chain(rest)
+          .find(|ty| refuses(ty))
+        {
+          let at = literal.map_or(String::new(), |l| format!(".{l}"));
+          let message = format!("{name}{at} is {ty}, cannot assign {input}");
+          return Err(mismatch("key", message));
+        }
+      }
+      match slot {
+        Some(slot) => leaf::UpdateCode::Slot(info.binding, slot),
+        None => leaf::UpdateCode::Key(Box::new((info.binding, key))),
+      }
+    }
+  };
   ctx.mark_initialized(info.binding).map_err(|e| {
     e.in_shard("Update")
       .with_param("variable", args.param_index("variable"))
   })?;
   Ok(Composed {
-    compiled: info.binding,
+    compiled,
     output: input,
   })
 }

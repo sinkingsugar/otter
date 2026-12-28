@@ -117,10 +117,22 @@ impl Default for Registry {
 pub struct Shape(u32);
 
 impl Shape {
+  /// The handle as a number, for code that stores one, and back.
+  pub(crate) fn raw(self) -> u32 {
+    self.0
+  }
+
+  /// `raw` of some shape.
+  pub(crate) fn from_raw(raw: u32) -> Shape {
+    Shape(raw)
+  }
+
   /// The shape of these keys, in any order; a repeated key panics (a bug
   /// in the caller, like a duplicate field in a struct literal).
   pub fn new<K: Into<Arc<str>>>(keys: impl IntoIterator<Item = K>) -> Shape {
-    let mut keys: Vec<Arc<str>> = keys.into_iter().map(Into::into).collect();
+    let given = keys.into_iter();
+    let mut keys: Vec<Arc<str>> = Vec::with_capacity(given.size_hint().0);
+    keys.extend(given.map(Into::into));
     keys.sort();
     if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
       panic!("duplicate table key {}", w[0]);

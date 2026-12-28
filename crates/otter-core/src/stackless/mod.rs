@@ -5,9 +5,10 @@
 
 mod arena;
 mod engine;
+pub(crate) mod flat;
 pub mod runtime;
 pub mod shards;
 
 pub use engine::Control;
-pub(crate) use engine::{Engine, Failed, failure_path};
+pub(crate) use engine::{Engine, EngineCalls, Failed, failure_path, recursion_limit};
 pub use runtime::Mesh;

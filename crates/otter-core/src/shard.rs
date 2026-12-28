@@ -282,6 +282,13 @@ pub trait Shard: 'static {
     None
   }
 
+  /// How the VM activates this shard as one instruction, when it keeps no
+  /// state and never suspends (`inline::LeafCall`).
+  #[doc(hidden)]
+  fn vm_leaf(_compiled: &Self::Compiled) -> Option<crate::inline::LeafForm<'_>> {
+    None
+  }
+
   /// An iteration shard (`ForEach`, `Map`, `Filter`, `Reduce`), which
   /// compose always lowers to flat code. Not a `Control` variant: the
   /// engine never sees one, and a variant more moved its dispatch.
@@ -494,6 +501,10 @@ pub trait CompiledNode: Send + Sync {
     None
   }
   #[doc(hidden)]
+  fn vm_leaf(&self) -> Option<crate::inline::LeafForm<'_>> {
+    None
+  }
+  #[doc(hidden)]
   fn iteration(&self) -> Option<&crate::shards::iterate::LoopCompiled> {
     None
   }
@@ -520,6 +531,10 @@ impl<S: Shard> CompiledNode for Node<S> {
 
   fn inline(&self) -> Option<crate::inline::InlineOp> {
     S::inline(&self.0)
+  }
+
+  fn vm_leaf(&self) -> Option<crate::inline::LeafForm<'_>> {
+    S::vm_leaf(&self.0)
   }
 
   fn iteration(&self) -> Option<&crate::shards::iterate::LoopCompiled> {

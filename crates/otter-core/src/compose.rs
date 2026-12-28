@@ -6,7 +6,6 @@
 //! only on a miss.
 
 use crate::hash::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -19,9 +18,11 @@ use crate::flow::{CompiledFlow, NO_ORIGIN, OriginName, OriginStep};
 use crate::function::{
   BlockArg, CallCompiled, CallTarget, CompiledFunction, FlowType, FunctionDef, KeepSlot,
 };
+use crate::inline::{Kind, Op};
 use crate::reload::{FunctionKey, FunctionRegistry};
 use crate::shard::{CompiledNode, Composed, ParamValue, ShardDef, ShardType};
 use crate::shards::Operand;
+use crate::shards::math::BinOp;
 use crate::signature::{Analysis, CallSite, Effects, Lifetime, NotInlined, NotVm, Occurrence};
 use crate::stackless::Control;
 use crate::types::Type;
@@ -58,6 +59,10 @@ pub struct Slot {
   pub index: usize,
   pub ty: Type,
   pub mutable: bool,
+  /// Of a local: something besides the instructions of the code composed
+  /// for its scope reads or writes it, a shard or a child flow
+  /// (`ComposeCtx::escaped`).
+  pub(crate) escapes: bool,
 }
 
 /// Names, types and mutability of a frame's slots. Names exist only here,
@@ -83,15 +88,37 @@ impl FrameLayout {
       index: self.slots.len(),
       ty,
       mutable,
+      escapes: false,
     };
     let before = self.index.insert(name.to_string(), slot.index);
     self.slots.push((name.to_string(), slot));
     (slot, before)
   }
 
+  /// Another name for a slot. Only for a frame's whole life: no block's
+  /// end undoes it.
+  fn alias(&mut self, name: &str, slot: usize) {
+    self.index.insert(name.to_string(), slot);
+  }
+
+  /// Whether a slot is a binding (`=`, a parameter, `input`): set where it
+  /// is declared and never again.
+  pub(crate) fn is_binding(&self, index: usize) -> bool {
+    !self.slots[index].1.mutable
+  }
+
   /// The type a slot was declared with.
   pub(crate) fn slot_type(&self, index: usize) -> Type {
     self.slots[index].1.ty
+  }
+
+  /// Marks slots something other than instructions reaches.
+  fn escape(&mut self, slots: &[u32]) {
+    for slot in slots {
+      if let Some((_, slot)) = self.slots.get_mut(*slot as usize) {
+        slot.escapes = true;
+      }
+    }
   }
 
   /// A slot no name reaches: a flattened composite keeps its input or a
@@ -101,6 +128,7 @@ impl FrameLayout {
       index: self.slots.len(),
       ty,
       mutable: true,
+      escapes: false,
     };
     self.slots.push((String::new(), slot));
     slot
@@ -252,7 +280,7 @@ fn not_vm_code(flow: &CompiledFlow) -> Option<NotVm> {
           _ => Some(NotVm::NoVmForm(node.name())),
         }
       }
-      crate::inline::Op::VmCall => Some(NotVm::CallsNotInlined),
+      crate::inline::Op::VmCall | crate::inline::Op::CallFlat => Some(NotVm::CallsNotInlined),
       _ => None,
     })
     .or_else(|| (!crate::inline::straight_line(&flow.code)).then_some(NotVm::NotStraightLine))
@@ -287,7 +315,6 @@ fn flat_branches(
   saved: Binding,
   input: Type,
 ) {
-  use crate::inline::Op;
   let mut to_end = Vec::with_capacity(chain.branches);
   for k in 0..chain.branches {
     if k > 0 {
@@ -338,6 +365,15 @@ impl Flat {
     u32::try_from(self.code.len()).expect("flow code fits u32")
   }
 
+  /// Room for this many more instructions, in one step when they are more
+  /// than there are.
+  fn reserve(&mut self, more: usize) {
+    if more > self.code.len() {
+      self.code.reserve_exact(more);
+      self.pc_nodes.reserve_exact(more);
+    }
+  }
+
   /// Starts the instructions of shard `index` of this flow.
   fn shard(&mut self, index: usize, name: impl FnOnce() -> OriginName) {
     if !self.record {
@@ -360,16 +396,37 @@ impl Flat {
   }
 
   /// A node of this flow with its one instruction.
-  fn node(&mut self, node: Arc<dyn CompiledNode>, name: &'static str, output: Type) {
+  fn node(
+    &mut self,
+    node: Arc<dyn CompiledNode>,
+    ty: &crate::ShardType,
+    input: Type,
+    output: Type,
+  ) {
     if self.record {
       self.origins.push(self.current);
     }
     self
       .pc_nodes
       .push(u32::try_from(self.nodes.len()).expect("node count fits u32"));
-    self
-      .code
-      .push(crate::inline::Instruction::new(node.inline(), name, output));
+    // An instruction of its own, or the one that activates any leaf. The
+    // flow owns the node next to the code that points into it.
+    let op = node.inline().or_else(|| {
+      if !crate::shards::runs_in_vm(ty) {
+        return None;
+      }
+      let leaf = crate::inline::LeafCall::new(&node)?;
+      Some(crate::inline::InlineOp(crate::inline::Op::Leaf(
+        leaf,
+        Kind::Any,
+      )))
+    });
+    self.code.push(crate::inline::Instruction::new(
+      op,
+      ty.name(),
+      input,
+      output,
+    ));
     self.nodes.push(node);
   }
 
@@ -384,9 +441,19 @@ impl Flat {
     self.code.push(crate::inline::Instruction::new(
       Some(crate::inline::InlineOp(op)),
       "",
+      Type::any(),
       output,
     ));
     at
+  }
+
+  /// The local the accumulator was just read from, on every way here.
+  fn reads_local(&self) -> Option<usize> {
+    let here = self.here();
+    if self.code.iter().any(|i| i.jump_target() == Some(here)) {
+      return None;
+    }
+    self.code.last()?.reads_local()
   }
 
   /// Points the jump at `at` to the next instruction.
@@ -487,7 +554,7 @@ impl Flat {
             .is_some_and(crate::inline::Instruction::ignores_accumulator);
         let saved = restored.then(|| saved.expect("a hidden slot for the input"));
         if let Some(saved) = saved {
-          self.op(crate::inline::Op::Set(saved), Type::any());
+          self.op(crate::inline::Op::set(saved), Type::any());
         }
         if run.ignores_input {
           self.op(crate::inline::Op::Const(Var::None), Type::none());
@@ -696,6 +763,42 @@ pub struct CompiledWire {
 }
 
 impl CompiledWire {
+  /// A function this wire was composed with, for tests of what outlives a
+  /// reload; not a stable API.
+  #[doc(hidden)]
+  pub fn function_body(
+    &self,
+    name: &str,
+  ) -> Option<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+    let body = self.functions.values().find(|f| f.def.name == name)?;
+    let body: Arc<dyn std::any::Any + Send + Sync> = body.clone();
+    Some(Arc::downgrade(&body))
+  }
+
+  /// The instructions of every function this wire was composed with, the
+  /// shards among them that run through the engine, by name, and the code
+  /// the VM runs (`examples/dump_code.rs`); not a stable API.
+  #[doc(hidden)]
+  pub fn function_instructions(&self) -> Vec<(String, Vec<String>)> {
+    self
+      .functions
+      .iter()
+      .map(|(key, body)| {
+        let kinds = body.flow.instruction_kinds();
+        let mut lines = vec![kinds.join(" "), body.flow.fallbacks().join(" ")];
+        if body.flat_ok && crate::vm::code::takes_arguments_first(body) {
+          let mut program = crate::vm::code::Program::default();
+          program.add(body, 0);
+          lines.push("on the flat stack, its calls not linked:".into());
+          lines.extend(program.dump());
+        }
+        lines.push("on a frame:".into());
+        lines.extend(body.flow.program(body.frame()).program.dump());
+        (key.name.clone(), lines)
+      })
+      .collect()
+  }
+
   /// Whether a local slot survives between root iterations.
   pub fn persistent(&self, slot: usize) -> bool {
     self.keeps.iter().any(|k| k.slot == slot)
@@ -704,7 +807,8 @@ impl CompiledWire {
   /// An instance's local frame at its start: every slot unset, except
   /// `Keep` slots at their initial values.
   pub fn fresh_locals(&self) -> Vec<Var> {
-    let mut locals = vec![Var::None; self.locals.len()];
+    // The VM's temporary comes after the locals.
+    let mut locals = vec![Var::None; self.locals.len() + 1];
     for keep in &self.keeps {
       locals[keep.slot] = keep.initial.clone();
     }
@@ -858,6 +962,11 @@ pub struct ComposeCtx<'a> {
   flow_index: Option<Option<crate::args::FlowIndex>>,
   /// Definite initialization of each local slot at the current compose point.
   initialized: Initialized,
+  /// The slot that holds the current input, while the first shard of a
+  /// function's body composes (`bind_input`).
+  entry_input: Option<usize>,
+  /// The shard just composed named that slot.
+  named_entry: bool,
   /// The child flow or wire the last error came out of.
   failed_child: Option<Child>,
   /// How many flows enclose the one being composed, counting wires
@@ -906,6 +1015,7 @@ impl ComposeCtx<'_> {
   /// visible; there is no fallback from an unknown local to the mesh.
   pub fn var(&mut self, name: &str) -> Option<VarInfo> {
     if let Some(slot) = self.locals.lookup(name) {
+      self.cache.named.push(slot.index as u32);
       return Some(VarInfo {
         binding: Binding::Local(slot.index),
         ty: slot.ty,
@@ -1124,6 +1234,7 @@ impl ComposeCtx<'_> {
       .scopes
       .declare(&mut self.locals, in_block, name, ty, mutable);
     self.initialized.declare();
+    self.cache.named.push(slot.index as u32);
     self.local_paths.push(self.diagnostic_path.clone());
     VarInfo {
       binding: Binding::Local(slot.index),
@@ -1133,13 +1244,49 @@ impl ComposeCtx<'_> {
     }
   }
 
+  /// Binds `name` to the current input. A function body that starts by
+  /// naming its input (`= n`) names the slot the input is already in, which
+  /// is a binding too; any other bind declares a slot of its own.
+  pub(crate) fn bind_input(&mut self, name: &str) -> VarInfo {
+    let ty = self.input;
+    if self.blocks == 0
+      && let Some(slot) = self.entry_input.take()
+      && self.locals.slot_type(slot) == ty
+    {
+      self.locals.alias(name, slot);
+      self.named_entry = true;
+      return VarInfo {
+        binding: Binding::Local(slot),
+        ty,
+        mutable: false,
+        initialized: true,
+      };
+    }
+    self.declare_local(name, ty, false)
+  }
+
   /// A frame slot without a name, for the flat code of a composite (its
   /// saved input, a loop counter). Cleared like any ordinary local.
   fn declare_hidden(&mut self, ty: Type) -> usize {
     let slot = self.locals.declare_hidden(ty);
     self.initialized.declare();
-    self.local_paths.push(self.diagnostic_path.clone());
+    // No name, so no diagnostic asks where it was declared.
+    self.local_paths.push(Vec::new());
     slot.index
+  }
+
+  /// Where a flattened branch or loop finds its input again: the binding
+  /// it was just read from, or a hidden slot it is saved in now. The second
+  /// must be released where the composite ends, the first is not its to end.
+  fn save_input(&mut self, input: Type, flat: &mut Flat) -> (Binding, bool) {
+    if let Some(slot) = flat.reads_local()
+      && self.locals.is_binding(slot)
+    {
+      return (Binding::Local(slot), false);
+    }
+    let saved = Binding::Local(self.declare_hidden(input));
+    flat.op(Op::set(saved), input);
+    (saved, true)
   }
 
   /// Lowers a `Repeat`, `While`, `When` or `If` to flat code in the parent
@@ -1155,7 +1302,6 @@ impl ComposeCtx<'_> {
   /// the run stops and continues the flat code after them. `false` for
   /// any other node, which stays a node of its own.
   fn flatten(&mut self, node: &Arc<dyn CompiledNode>, input: Type, flat: &mut Flat) -> bool {
-    use crate::inline::Op;
     let Some(control) = node.control() else {
       // The iteration shards, which have no `Control` of their own.
       return match node.iteration() {
@@ -1169,8 +1315,7 @@ impl ComposeCtx<'_> {
     match control {
       Control::When(p) | Control::While(p) => {
         let looping = matches!(control, Control::While(_));
-        let saved = Binding::Local(self.declare_hidden(input));
-        flat.op(Op::Set(saved), input);
+        let (saved, owned) = self.save_input(input, flat);
         let top = flat.here();
         flat.append(&p.pred);
         // `WhenNot` leaves on true.
@@ -1187,18 +1332,20 @@ impl ComposeCtx<'_> {
         }
         flat.target(exit);
         flat.op(Op::get(saved), input);
-        flat.release(saved, input);
+        if owned {
+          flat.release(saved, input);
+        }
       }
       Control::Repeat(r) => {
         let saved = Binding::Local(self.declare_hidden(input));
-        flat.op(Op::Set(saved), input);
+        flat.op(Op::set(saved), input);
         let counter = r.times.as_ref().map(|times| {
           let counter = Binding::Local(self.declare_hidden(Type::int()));
           match times {
             Operand::Const(v) => flat.op(Op::Const(v.clone()), Type::any()),
             Operand::Bound(b) => flat.op(Op::get(*b), Type::any()),
           };
-          flat.op(Op::Set(counter), Type::any());
+          flat.op(Op::set(counter), Type::any());
           counter
         });
         let top = flat.here();
@@ -1226,9 +1373,12 @@ impl ComposeCtx<'_> {
         };
         self.inline_depth = self.inline_depth.max(body.inline_depth + 1);
         let fdef = body.def.clone();
-        let base = self.declare_hidden(Type::any());
-        for _ in 1..body.locals.len() {
-          self.declare_hidden(Type::any());
+        let base = self.locals.len();
+        for slot in 0..body.locals.len() {
+          let hidden = self.declare_hidden(body.locals.slot_type(slot));
+          if body.locals.slots[slot].1.escapes {
+            self.locals.escape(&[hidden as u32]);
+          }
         }
         let input_slot = Binding::Local(base + body.input_slot);
         let reads_input = body
@@ -1240,14 +1390,14 @@ impl ComposeCtx<'_> {
         // binding the arguments clobbers the accumulator; otherwise it
         // flows straight into the body.
         if !fdef.ignores_input() && (reads_input || !c.args.is_empty()) {
-          flat.op(Op::Set(input_slot), input);
+          flat.op(Op::set(input_slot), input);
         }
         for (slot, arg) in body.param_slots.iter().zip(&c.args) {
           match arg {
             Operand::Const(v) => flat.op(Op::Const(v.clone()), Type::any()),
             Operand::Bound(b) => flat.op(Op::get(*b), Type::any()),
           };
-          flat.op(Op::Set(Binding::Local(base + slot)), Type::any());
+          flat.op(Op::set(Binding::Local(base + slot)), Type::any());
         }
         if fdef.ignores_input() {
           flat.op(Op::Const(Var::None), Type::none());
@@ -1297,6 +1447,9 @@ impl ComposeCtx<'_> {
         }
         for instruction in &body.flow.code {
           let clears = matches!(instruction.op, Op::Clear(_));
+          if instruction.may_mention_any() {
+            last_use.fill(Some(false));
+          }
           instruction.visit_locals(&mut |slot| last_use[slot] = Some(clears));
         }
         for (slot, used) in last_use.iter().enumerate() {
@@ -1330,10 +1483,89 @@ impl ComposeCtx<'_> {
         );
       }
       Control::If(i) => {
-        let saved = Binding::Local(self.declare_hidden(input));
-        flat.op(Op::Set(saved), input);
+        let (saved, owned) = self.save_input(input, flat);
         flat_branches(flat, i, saved, input);
-        flat.release(saved, input);
+        if owned {
+          flat.release(saved, input);
+        }
+      }
+      Control::Sub(body) => {
+        let (saved, owned) = self.save_input(input, flat);
+        flat.append(body);
+        flat.op(Op::get(saved), input);
+        if owned {
+          flat.release(saved, input);
+        }
+      }
+      Control::Conditions(c) => {
+        use crate::shards::control::Condition;
+        let (saved, owned) = self.save_input(input, flat);
+        let mut decided = Vec::with_capacity(c.conditions.len());
+        for condition in &c.conditions {
+          match condition {
+            Condition::Const(b) => {
+              flat.op(Op::Const(Var::Bool(*b)), Type::bool());
+            }
+            Condition::Bound(b) => {
+              flat.op(Op::get(*b), Type::bool());
+            }
+            Condition::Flow(i) => {
+              flat.op(Op::get(saved), input);
+              flat.append(&c.flows[*i]);
+            }
+          }
+          // `All` is decided by the first false, `Any` by the first true.
+          let jump = if c.stop_on {
+            Op::JumpIf(0)
+          } else {
+            Op::JumpIfNot(0)
+          };
+          decided.push(flat.op(jump, Type::any()));
+        }
+        flat.op(Op::Const(Var::Bool(!c.stop_on)), Type::bool());
+        let end = flat.op(Op::Jump(0), Type::any());
+        for jump in decided {
+          flat.target(jump);
+        }
+        flat.op(Op::Const(Var::Bool(c.stop_on)), Type::bool());
+        flat.target(end);
+        if owned {
+          flat.release(saved, input);
+        }
+      }
+      Control::Match(m) => {
+        let (saved, owned) = self.save_input(input, flat);
+        // One place for all the cases: a match may have thousands.
+        let cases = m.flows.iter().map(|f| f.code.len() + 5).sum();
+        flat.reserve(cases);
+        let mut to_end = Vec::with_capacity(m.flows.len());
+        // Compose proved a case for every input: without a default, what no
+        // other case took is the last one's.
+        let last = m.flows.len() - 1;
+        for (i, flow) in m.flows.iter().enumerate() {
+          let next = (i < last).then(|| {
+            if i > 0 {
+              flat.op(Op::get(saved), input);
+            }
+            flat.op(
+              Op::Equal(false, Operand::Const(m.values[i].clone())),
+              Type::bool(),
+            );
+            flat.op(Op::JumpIfNot(0), Type::any())
+          });
+          flat.op(Op::get(saved), input);
+          flat.append(flow);
+          if let Some(next) = next {
+            to_end.push(flat.op(Op::Jump(0), Type::any()));
+            flat.target(next);
+          }
+        }
+        for jump in to_end {
+          flat.target(jump);
+        }
+        if owned {
+          flat.release(saved, input);
+        }
       }
       _ => return false,
     }
@@ -1350,13 +1582,12 @@ impl ComposeCtx<'_> {
   /// an input checked at activation, go through the slow-tier `Element`,
   /// `EntryKey` and `Rebuild`.
   fn flatten_loop(&mut self, l: &crate::shards::iterate::LoopCompiled, flat: &mut Flat) {
-    use crate::inline::Op;
     use crate::shards::iterate::{LoopKind, Source};
     let any = Type::any();
     let kind = l.kind;
     let static_seq = l.source == Source::Seq;
     let saved = Binding::Local(self.declare_hidden(l.input));
-    flat.op(Op::Set(saved), l.input);
+    flat.op(Op::set(saved), l.input);
     // The length, into the counter.
     let counter = Binding::Local(self.declare_hidden(Type::int()));
     if static_seq {
@@ -1364,14 +1595,14 @@ impl ComposeCtx<'_> {
     } else {
       flat.op(Op::IterLen(kind), Type::int());
     }
-    flat.op(Op::Set(counter), Type::int());
+    flat.op(Op::set(counter), Type::int());
     // The index: the index name's slot when it is the sequence's index.
     let index = match l.index {
       Some(b) if static_seq => b,
       _ => Binding::Local(self.declare_hidden(Type::int())),
     };
     flat.op(Op::Const(Var::Int(0)), Type::int());
-    flat.op(Op::Set(index), Type::int());
+    flat.op(Op::set(index), Type::int());
     // The element's slot: the value name's, or hidden when Filter needs it
     // again after the predicate.
     let collects_element = kind == LoopKind::Filter && static_seq;
@@ -1389,7 +1620,7 @@ impl ComposeCtx<'_> {
     let out = matches!(kind, LoopKind::Map | LoopKind::Filter).then(|| {
       let out = Binding::Local(self.declare_hidden(collected_type));
       flat.op(Op::Const(Var::seq(Vec::new())), collected_type);
-      flat.op(Op::Set(out), collected_type);
+      flat.op(Op::set(out), collected_type);
       out
     });
     let acc = (kind == LoopKind::Reduce).then(|| {
@@ -1408,16 +1639,17 @@ impl ComposeCtx<'_> {
           // loop runs over the rest.
           flat.op(Op::get(saved), l.input);
           flat.op(Op::Element(index, kind), l.element);
-          flat.op(Op::Set(acc), l.acc_type);
+          flat.op(Op::set(acc), l.acc_type);
           flat.op(Op::Inc(index), Type::int());
           flat.op(Op::get(counter), Type::int());
-          flat.op(Op::AddIntConst(-1), Type::int());
+          let one = Operand::Const(Var::Int(1));
+          flat.op(Op::Arith(BinOp::Subtract, one, Kind::Int), Type::int());
         }
       }
       if l.init.is_none() {
-        flat.op(Op::Set(counter), Type::int());
+        flat.op(Op::set(counter), Type::int());
       } else {
-        flat.op(Op::Set(acc), l.acc_type);
+        flat.op(Op::set(acc), l.acc_type);
       }
       acc
     });
@@ -1428,16 +1660,16 @@ impl ComposeCtx<'_> {
     {
       flat.op(Op::get(saved), l.input);
       flat.op(Op::EntryKey(index), any);
-      flat.op(Op::Set(key), any);
+      flat.op(Op::set(key), any);
     }
     flat.op(Op::get(saved), l.input);
     if static_seq {
-      flat.op(Op::Take(Operand::Bound(index)), l.element);
+      flat.op(Op::Take(Operand::Bound(index), Kind::Any), l.element);
     } else {
       flat.op(Op::Element(index, kind), l.element);
     }
     if let Some(element) = element {
-      flat.op(Op::Set(element), l.element);
+      flat.op(Op::set(element), l.element);
     }
     flat.append(&l.body);
     match kind {
@@ -1455,7 +1687,7 @@ impl ComposeCtx<'_> {
         flat.target(skip);
       }
       LoopKind::Reduce => {
-        flat.op(Op::Set(acc.expect("Reduce's accumulator")), l.acc_type);
+        flat.op(Op::set(acc.expect("Reduce's accumulator")), l.acc_type);
       }
     }
     flat.op(Op::Inc(index), Type::int());
@@ -1516,6 +1748,8 @@ impl ComposeCtx<'_> {
     let ty = initial.type_of();
     let info = self.declare_local(name, ty, true);
     if let Binding::Local(slot) = info.binding {
+      // Read by the next iteration, and set by the frame's creation.
+      self.locals.escape(&[slot as u32]);
       self.keeps.push(KeepSlot {
         name: name.to_string(),
         slot,
@@ -1719,6 +1953,7 @@ impl ComposeCtx<'_> {
         name: def.name().into(),
       });
       let node_input = self.input;
+      let named = self.cache.named.len();
       let parent_analysis = std::mem::replace(
         &mut self.analysis,
         Analysis {
@@ -1797,8 +2032,22 @@ impl ComposeCtx<'_> {
         None => OriginName::Shard(def.ty.name()),
       });
       if !self.flatten(&composed.compiled, node_input, &mut flat) {
-        flat.node(composed.compiled, def.ty.name(), composed.output);
+        flat.node(composed.compiled, def.ty, node_input, composed.output);
+        if std::mem::take(&mut self.named_entry) {
+          // It named the slot the input is in: nothing to move.
+          flat.code.last_mut().expect("just added").op = crate::inline::Op::Pass;
+        }
+        // The slots it names are in its instruction, or a call's arguments;
+        // or only it knows them, and its child flows.
+        let instruction = flat.code.last().expect("just added");
+        if matches!(instruction.op, Op::Fallback) || instruction.may_mention_any() {
+          self.locals.escape(&self.cache.named[named..]);
+        }
       }
+      if self.blocks == 0 {
+        self.cache.named.truncate(named);
+      }
+      self.entry_input = None;
       if composed.output == Type::never() {
         diverged = true;
       }
@@ -1819,7 +2068,15 @@ impl ComposeCtx<'_> {
     } = flat;
     released_slots.sort_unstable();
     released_slots.dedup();
-    crate::inline::lower_scratch_releases(&mut code);
+    // Every write says what its slot holds. At the scope's end every name in
+    // it was looked up, so what reaches each slot is known too.
+    let whole = self.blocks == 0;
+    for instruction in &mut code {
+      if let Op::Set(Binding::Local(slot), kind, private) = &mut instruction.op {
+        let slot = &self.locals.slots[*slot].1;
+        (*kind, *private) = (Kind::of(slot.ty), whole && !slot.escapes);
+      }
+    }
     let leaf = crate::inline::leaf_code(&code);
     Ok(CompiledFlow {
       analysis,
@@ -1834,6 +2091,7 @@ impl ComposeCtx<'_> {
           released_slots,
         })
       }),
+      program: Default::default(),
       origins: record.then(|| {
         Box::new(crate::flow::Origins {
           at: origins.into_boxed_slice(),
@@ -2590,7 +2848,7 @@ struct EvalEntry {
 pub type HashFn = fn(&WireDef, Type) -> u64;
 
 fn default_hash(def: &WireDef, input: Type) -> u64 {
-  let mut hasher = DefaultHasher::new();
+  let mut hasher = crate::hash::Digest::new();
   def.hash(&mut hasher);
   input.hash(&mut hasher);
   hasher.finish()
@@ -2622,6 +2880,9 @@ pub struct ComposeCache {
   /// Flows composed through this cache record where each instruction comes
   /// from (`CompiledFlow::origins`): a cache made to locate a failure.
   pub(crate) record_origins: bool,
+  /// The locals named by the shards being composed, by slot, latest last: a
+  /// buffer kept between composes.
+  named: Vec<u32>,
   /// Call occurrences record how each call site runs (`Occurrence::call`),
   /// for `check --json`: off unless a check asks, so a device's compiled
   /// flows carry none of it (`Mesh::record_call_sites`).
@@ -2647,6 +2908,7 @@ impl ComposeCache {
       evaluations: HashMap::default(),
       eval_floors: Vec::new(),
       record_origins: false,
+      named: Vec::new(),
       record_call_sites: false,
     }
   }
@@ -2706,6 +2968,8 @@ impl ComposeCache {
         flow_index: None,
         scopes: Scopes::default(),
         initialized: Initialized::default(),
+        entry_input: None,
+        named_entry: false,
         failed_child: None,
         depth,
         blocks: 0,
@@ -2768,7 +3032,7 @@ impl ComposeCache {
     depth: usize,
   ) -> Result<Arc<CompiledFunction>> {
     let key = {
-      let mut hasher = DefaultHasher::new();
+      let mut hasher = crate::hash::Digest::new();
       def.hash(&mut hasher);
       input.hash(&mut hasher);
       hasher.finish()
@@ -2810,6 +3074,8 @@ impl ComposeCache {
         flow_index: None,
         scopes: Scopes::default(),
         initialized: Initialized::default(),
+        entry_input: None,
+        named_entry: false,
         failed_child: None,
         depth,
         blocks: 0,
@@ -2831,6 +3097,7 @@ impl ComposeCache {
         .map(|p| slot_of(ctx.declare_local(&p.name, p.ty, false)))
         .collect();
       let input_slot = slot_of(ctx.declare_local("input", input, false));
+      ctx.entry_input = Some(input_slot);
       ctx
         .compose_flow_unscoped(&def.body, input)
         .and_then(|mut flow| {
@@ -2941,6 +3208,7 @@ impl ComposeCache {
         .code
         .iter()
         .any(|i| matches!(i.op, crate::inline::Op::VmCall));
+    let flat_ok = !def.stateful && !def.has_flow_params() && crate::inline::flat_code(&flow.code);
     let block_leaf = !def.stateful
       && def.has_flow_params()
       && flow
@@ -2951,7 +3219,7 @@ impl ComposeCache {
           crate::inline::Op::Fallback => {
             matches!(flow.nodes[*node as usize].control(), Some(Control::Run(_)))
           }
-          crate::inline::Op::VmCall => false,
+          crate::inline::Op::VmCall | crate::inline::Op::CallFlat => false,
           _ => true,
         });
     let compiled = Arc::new(CompiledFunction {
@@ -2960,6 +3228,7 @@ impl ComposeCache {
       native_state,
       vm_only,
       vm_leaf,
+      flat_ok,
       block_leaf,
       lazy_refs,
       inline_depth,
