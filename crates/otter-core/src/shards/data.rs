@@ -940,11 +940,15 @@ pub const STRING_FORMAT_DESC: ShardDesc = ShardDesc {
 pub struct StringFormat;
 
 /// The items' text, one after the other.
-pub(crate) fn format<'a>(items: impl Iterator<Item = &'a Var>) -> Result<Var> {
-  crate::var::build_text(|out| {
+pub(crate) fn format<'a, T>(
+  items: impl Iterator<Item = &'a Var>,
+  done: impl FnOnce(&str) -> T,
+) -> Result<T> {
+  let write = |out: &mut String| {
     items.for_each(|item| crate::var::write_text(item, out));
     Ok(())
-  })
+  };
+  crate::var::write_then(write, done)
 }
 
 impl LeafShard for StringFormat {
@@ -990,6 +994,6 @@ impl LeafShard for StringFormat {
         "String.Format: input is not a sequence".into(),
       ));
     };
-    format(items.iter()).map(Flow::Next)
+    format(items.iter(), Var::string).map(Flow::Next)
   }
 }

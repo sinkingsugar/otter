@@ -367,6 +367,95 @@ fn a_call_lets_go_of_its_values() {
   }
 }
 
+/// A text read out of a record to be converted or counted is only lent; one
+/// put into a record goes there whole. In every way, and when it fails, the
+/// host's is the only one left at the end.
+#[test]
+fn texts_that_are_converted_are_let_go() {
+  let body = "= r
+  r | Var(own)
+  own.s | ToInt = n
+  r.s | ToFloat | ToInt | Math.Add(n) = m
+  r.s | Count | Math.Add(m) = k
+  \"\" | Var(long)  r.s | AppendTo(long)  r.s | AppendTo(long)
+  0 | Var(i)
+  Repeat({ r.s | ToString = t  {n: own.n s: t} | Update(own)  own.s | Count | Math.Add(i) | Update(i) } times: 3)
+  long | Count | Math.Add(k) | Math.Add(i)";
+  let text = format!(
+    "@fn(F input: {{n: Int s: String}} output: Int params: {{}} {{ {body} }})
+@fn(Main input: {{n: Int s: String}} output: Int params: {{}} {{ F }})"
+  );
+  // 12 twice, two characters, four, and three times two.
+  for (held, wanted) in [("12", Some(36)), ("x", None), ("1.5", None)] {
+    for flat in [true, false] {
+      for budget in [None, Some(Budget::default())] {
+        let mut mesh = mesh(&text, 64);
+        mesh.set_flat_calls(flat);
+        let given: Arc<str> = Arc::from(held);
+        let input = Var::table([("n", Var::Int(1)), ("s", Var::from_string(given.clone()))]);
+        let wire = mesh.compile("main", input.type_of()).unwrap();
+        for _ in 0..3 {
+          let id = mesh.spawn(&wire, input.clone()).unwrap();
+          match &budget {
+            None => mesh.tick(),
+            Some(b) => mesh.tick_budgeted(&b.start()),
+          };
+          match (mesh.take_outcome(id).expect("finished"), wanted) {
+            (Outcome::Completed(got), Some(wanted)) => assert_eq!(got, Var::Int(wanted)),
+            (Outcome::Failed(_), None) => {}
+            (outcome, _) => panic!("{held}: {outcome:?}"),
+          }
+          assert_eq!(Arc::strong_count(&given), 2, "{held}, flat: {flat}");
+        }
+      }
+    }
+  }
+}
+
+/// The sum that makes a call's input runs after its other arguments are in
+/// place; when it overflows, what was spent is what it is step by step.
+#[test]
+fn an_input_that_overflows_has_spent_what_it_says() {
+  let text = "@fn(Down input: Int output: Int params: {by: Int k: Int} { = n
+  n | If({Is(0)} {k} { n | Math.Add(by) | Math.Add(9223372036854775800) | Math.Add(5) | Down(by: k k: by) }) })
+@fn(Slide input: Int output: Int params: {by: Int k: Int} { = n
+  k | If({Is(0)} {n} { k | Math.Subtract(1) = l  n | Math.Add(1000000000) | Slide(by: by k: l) }) })
+@fn(Main input: None output: Int params: {} {
+  Maybe({3 | Down(by: 1 k: 2)} {-1} silent: true) = a
+  9223372034000000000 | Slide(by: 1 k: 9) | Math.Add(a) })";
+  let mut ways = [true, false, true].map(|flat| Way::new(mesh(text, 64), flat).expect("valid"));
+  ways[2].literal = true;
+  let [a, b, c] = ways.map(|mut way| way.run(Some(Budget::default())));
+  assert!(a.outcome.contains("overflow"), "{a:?}");
+  assert_eq!(a, b);
+  assert_eq!(a, c);
+}
+
+/// Calls whose results are only returned: through many callers at once, as
+/// numbers and as what has to be released, and failing at the bottom.
+#[test]
+fn a_result_passes_through_callers_that_only_return_it() {
+  let text = "@fn(Even input: Int output: Bool params: {} { = n
+  n | If({Is(0)} {true} {n | Math.Subtract(1) | Odd}) })
+@fn(Odd input: Int output: Bool params: {} { = n
+  n | If({Is(0)} {false} {n | Math.Subtract(1) | Even}) })
+@fn(Down input: Int output: Int params: {by: Int k: Int} { = n
+  n | If({IsLess(1)} {k | Math.Divide(n)} { k | Math.Add(1) = l  n | Math.Subtract(by) | Down(by: by k: l) }) })
+@fn(Pair input: Int output: Any params: {} { = n
+  n | If({Is(0)} {[1 2]} { n | Math.Subtract(1) | Pair }) })
+@fn(Main input: None output: Any params: {} {
+  9 | Even = a  50 | Even = b  7 | Down(by: 2 k: 40) = c  5 | Pair = d
+  Maybe({6 | Down(by: 2 k: 0)} {-9} silent: true) = e
+  [a b c d e] })";
+  for flat in [true, false] {
+    let (ran, (entered, refused)) = run(text, 64, flat, None);
+    // At -1 after four steps, 44 by -1; at 0 a division by zero.
+    let once = "Seq([Bool(false), Bool(true), Int(-44), Seq([Int(1), Int(2)]), Int(-9)]);";
+    assert_eq!(ran.outcome, once.repeat(2), "flat: {flat}");
+    assert_eq!((entered > 0, refused > 0), (flat, !flat));
+  }
+}
+
 /// A call reads the mesh variable it was given as it was, whatever it does
 /// to the variable itself.
 #[test]
@@ -381,12 +470,17 @@ fn a_mesh_variable_given_to_a_call_may_change_below_it() {
     s | Take(0) | Math.Add(below)
   })
 })
-@fn(Main input: None output: Int params: {} uses: [q] mutates: [q] { 5 | Change(s: q) })";
-  for flat in [true, false] {
-    let (ran, (entered, _)) = run(text, 64, flat, None);
-    // 7 + 5 + 4 + 3 + 2, then with the [5] the first run left.
-    assert_eq!(ran.outcome, "Int(21);Int(19);", "flat: {flat}");
-    assert_eq!(entered > 0, flat);
+@fn(Main input: None output: Int params: {} uses: [q] mutates: [q] { BEFORE 5 | Change(s: q) })";
+  // From the flat stack, and from a frame of the engine, where `Maybe` keeps
+  // `Main`.
+  for before in ["", "Maybe({none} silent: true)"] {
+    let text = text.replace("BEFORE", before);
+    for flat in [true, false] {
+      let (ran, (entered, _)) = run(&text, 64, flat, None);
+      // 7 + 5 + 4 + 3 + 2, then with the [5] the first run left.
+      assert_eq!(ran.outcome, "Int(21);Int(19);", "flat: {flat}");
+      assert_eq!(entered > 0, flat);
+    }
   }
 }
 
@@ -403,6 +497,21 @@ fn shortcuts_give_what_the_whole_way_gives() {
     (
       "[\"banana\"] | String.Join | String.Replace(\"an\" \"xy\") = t  [t]",
       Ok("bxyxya"),
+    ),
+    // A text a record would take, but for another reader: the next round, or
+    // another name of it.
+    (
+      "7 | ToString = t  {n: 1 s: \"a\"} | Var(r)  \"\" | Var(all)  Repeat({ {n: r.n s: t} | Update(r)  r.s | AppendTo(all) } times: 4)  [all]",
+      Ok("7777"),
+    ),
+    (
+      "{n: 1 s: \"a\"} | Var(r)  7 | ToString = t = u  {n: r.n s: t} | Update(r)  [u \",\" r.s]",
+      Ok("7,7"),
+    ),
+    // A number that comes from an addition one way and not the other.
+    (
+      "[5 6] = xs  0 | Var(i)  0 | Var(s)  Repeat({ i | Math.Mod(2) | If({Is(0)} {xs.1} {i | Math.Add(100)}) | Math.Add(1) | Math.Add(s) | Update(s)  Math.Inc(i) } times: 4)  [s]",
+      Ok("220"),
     ),
     ("-9.0e15 | ToInt = n  [n]", Ok("-9000000000000000")),
     (

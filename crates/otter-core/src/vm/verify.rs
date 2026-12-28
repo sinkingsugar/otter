@@ -6,8 +6,10 @@
 
 use super::BORROWED;
 use super::code::{
-  CONST, Code, FRAME, Ins, KIND_MASK, MESH, NOTHING, Program, RELEASES, Ref, jumps,
+  CONST, Code, FRAME, Ins, KIND_MASK, MESH, NOTHING, Program, RELEASES, Ref, TAIL, chain, jumps,
+  makes_int, plain, then,
 };
+use crate::inline::Instruction;
 use crate::var::Var;
 
 /// What a field of an instruction is.
@@ -32,17 +34,17 @@ enum Field {
 fn fields(code: Code) -> [Field; 3] {
   use Code::*;
   use Field::*;
-  match code {
+  match plain(code) {
     AddInt | SubInt | MulInt | AddFloat | SubFloat | MulFloat | DivFloat => [Frame, Frame, Frame],
-    AddIntI | MulIntI | ModIntI | ToInt | ToFloat | Expect => [Frame, Frame, Other],
+    AddIntI | MulIntI | ModIntI | ToInt | ToFloat | Expect | CopySlot => [Frame, Frame, Other],
     AddFloatK | MulFloatK => [Frame, Frame, Float],
     AddFloat4 => [Frame, Frame, Read],
-    Arith | ArithRest | Compare | Equal | Take | TakeLent => [Frame, Read, Read],
-    Copy | Lend | TakeSlot | TakeSlotLent | Leaf | Generic => [Frame, Read, Other],
-    Assign | SetSlot | Push => [Change, Read, Other],
+    Arith | ArithRest | Compare | Equal | Take | TakeLent | Element => [Frame, Read, Read],
+    Copy | Lend | TakeSlot | TakeSlotLent | Leaf | Generic | ToText | Count => [Frame, Read, Other],
+    Assign | SetSlot | Push | Append => [Change, Read, Other],
     Move => [Change, Change, Other],
     SetKey => [Change, Read, Read],
-    Drop | LoopTest | LoopBack => [Frame, Other, Other],
+    Drop | LoopTest | LoopBack | LoopBackInt => [Frame, Other, Other],
     Inc => [Change, Other, Other],
     LessInt | LessEqualInt | MoreInt | MoreEqualInt | LessFloat | LessEqualFloat | MoreFloat
     | MoreEqualFloat => [Frame, Frame, Other],
@@ -59,19 +61,29 @@ fn fields(code: Code) -> [Field; 3] {
     Return => [Other, Frame, Other],
     ReturnAny | End | Stop => [Other, Read, Other],
     Nop | Jump | Site | Body => [Other, Other, Other],
+    AddIntICall | AddIntILoop | IncLoop | AddIntC | AddIntIC | SubIntC | MulIntC | MulIntIC
+    | ModIntIC | LessIntIC | LessEqualIntIC | MoreIntIC | MoreEqualIntIC | EqualIntIC
+    | NotEqualIntIC => {
+      unreachable!("not as they are (`plain`)")
+    }
   }
 }
 
 /// How much there is of what a body's code may name.
-pub(crate) struct Bounds {
+pub(crate) struct Bounds<'a> {
   /// Slots of its frame, or that it may use of the flat stack.
   pub frame: usize,
   pub mesh: usize,
+  /// Every instruction of the program a run may start at.
+  pub starts: &'a [usize],
+  /// The flow's, by `At::pc`.
+  pub ir: &'a [Instruction],
 }
 
 /// Checks the code from `start` on, one body's.
-pub(crate) fn verify(program: &Program, start: usize, bounds: &Bounds) {
+pub(crate) fn verify(program: &Program, start: usize, bounds: &Bounds<'_>) {
   let code = &program.code[start..];
+  counters(program, start, bounds);
   for (i, ins) in code.iter().enumerate() {
     let place = |r: Ref, constants: bool| {
       let (kind, offset) = (r & KIND_MASK, (r & !KIND_MASK) as usize);
@@ -119,10 +131,50 @@ pub(crate) fn verify(program: &Program, start: usize, bounds: &Bounds) {
       let slots = &list[1..][..list[0] as usize];
       assert!(slots.iter().all(|s| (*s as usize) < bounds.frame), "{i}");
     }
+    if chain(ins.code).is_some() {
+      let before = i.checked_sub(1).map(|i| &code[i]);
+      let reads = if jumps(ins.code) { ins.a } else { ins.b };
+      assert!(
+        before.is_some_and(|b| makes_int(b.code) && b.a == reads),
+        "{i}: {ins:?} has no Int from {before:?}"
+      );
+    }
+    if ins.x & BORROWED != 0 && matches!(ins.code, Code::ToInt | Code::ToFloat | Code::Count) {
+      frame(ins.b);
+    }
+    if matches!(ins.code, Code::SetSlot | Code::SetKey | Code::Push) && ins.x != 0 {
+      // Taken.
+      place(ins.b, false);
+    }
+    if makes_int(ins.code) && ins.x != then::OTHER {
+      let next = code.get(i + 1).map(|next| next.code);
+      assert!(
+        next.map(then::of) == Some(ins.x),
+        "{i}: {ins:?} before {next:?}"
+      );
+    }
+    let joined = match ins.code {
+      Code::AddIntICall => Some(Code::Call),
+      Code::AddIntILoop | Code::IncLoop => Some(Code::LoopBackInt),
+      _ => None,
+    };
+    if joined.is_some() {
+      let next = code.get(i + 1).map(|next| next.code);
+      assert!(next == joined, "{i}: {ins:?} before {next:?}");
+    }
+    if ins.code == Code::Call && ins.x & TAIL != 0 {
+      let next = &code[i + 2];
+      assert!(
+        ins.x == TAIL && next.code == Code::Return && next.x == 0 && next.b == ins.c,
+        "{i}: {ins:?} before {next:?}"
+      );
+    }
     if jumps(ins.code) {
       let to = i as i64 + i64::from(ins.c as i32) / size_of::<Ins>() as i64;
       let lands = usize::try_from(to).is_ok_and(|to| to < code.len());
       assert!(lands, "{i}: {ins:?} jumps to {to} of {}", code.len());
+      let chained = chain(code[to as usize].code).is_some();
+      assert!(!chained, "{i}: {ins:?} jumps between two that go together");
     }
     match ins.code {
       Code::Jump | Code::Return | Code::ReturnAny | Code::End | Code::Stop => {}
@@ -143,6 +195,69 @@ pub(crate) fn verify(program: &Program, start: usize, bounds: &Bounds) {
         }
       }
       _ => assert!(i + 1 < code.len(), "{i}: {ins:?} runs on past the end"),
+    }
+  }
+}
+
+/// Every `LoopBackInt` finds an Int in its counter's slot, which it reads
+/// without a look. Not by where the loop is, as the translator sees it
+/// (`Translator::counts`), but by every way to it: going back from it along
+/// the code, each comes to an instruction that looked at the slot and found
+/// one, and before that to no start of a run, nor to anything else that has
+/// to do with the slot.
+fn counters(program: &Program, start: usize, bounds: &Bounds<'_>) {
+  let code = &program.code[start..];
+  if !code.iter().any(|ins| ins.code == Code::LoopBackInt) {
+    return;
+  }
+  let target =
+    |i: usize| (i as i64 + i64::from(code[i].c as i32) / size_of::<Ins>() as i64) as usize;
+  let mut before: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
+  for (i, ins) in code.iter().enumerate() {
+    if jumps(ins.code) {
+      before[target(i)].push(i);
+    }
+    match ins.code {
+      Code::Jump | Code::Return | Code::ReturnAny | Code::End | Code::Stop | Code::Site => {}
+      Code::Call | Code::CallOut => before[i + 2].push(i),
+      _ => before[i + 1].push(i),
+    }
+  }
+  let mut seen = vec![usize::MAX; code.len()];
+  for (at, ins) in code.iter().enumerate() {
+    if ins.code != Code::LoopBackInt {
+      continue;
+    }
+    let counter = ins.a;
+    let mut next = vec![at];
+    seen[at] = at;
+    while let Some(i) = next.pop() {
+      assert!(
+        !bounds.starts.contains(&(start + i)),
+        "{at}: {ins:?}: a run that starts at {i} gets there without a look at its counter"
+      );
+      for &from in &before[i] {
+        let by = &code[from];
+        // It found an Int there, and left one, or did not go on. Of the
+        // unchecked one that is what this shows, for each time it runs from
+        // the times before.
+        let looked = matches!(by.code, Code::LoopTest | Code::LoopBack | Code::LoopBackInt);
+        if looked && by.a == counter || std::mem::replace(&mut seen[from], at) == at {
+          continue;
+        }
+        let names = fields(plain(by.code)).into_iter().zip([by.a, by.b, by.c]);
+        let slot = |field| !matches!(field, Field::Float | Field::List | Field::Other);
+        let named = names
+          .into_iter()
+          .any(|(field, r)| slot(field) && r == counter);
+        let leaf = matches!(
+          by.code,
+          Code::Leaf | Code::ToInt | Code::ToFloat | Code::ToText
+        ) || by.code == Code::Expect;
+        let binds = leaf && bounds.ir[program.at[start + from].pc as usize].may_mention_any();
+        assert!(!named && !binds, "{at}: {ins:?} after {from}: {by:?}");
+        next.push(from);
+      }
     }
   }
 }

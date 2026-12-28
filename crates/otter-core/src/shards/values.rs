@@ -705,6 +705,16 @@ pub(crate) fn fail(name: &str, what: &str) -> Error {
   Error::Activation(format!("{name}: {what}"))
 }
 
+/// How many characters a text has. In a short one counted byte by byte: the
+/// standard count prepares more than that costs.
+pub(crate) fn characters(text: &str) -> i64 {
+  if text.len() > 32 {
+    return text.chars().count() as i64;
+  }
+  // All but the bytes that go on with a character.
+  text.bytes().filter(|b| b & 0xc0 != 0x80).count() as i64
+}
+
 pub struct CountOp;
 impl PureOp for CountOp {
   const DESC: ShardDesc = pure_desc(
@@ -723,7 +733,7 @@ impl PureOp for CountOp {
     Ok(Var::Int(match input {
       Var::Seq(s) => s.len() as i64,
       Var::Table(t) => t.len() as i64,
-      Var::String(s) => s.chars().count() as i64,
+      Var::String(s) => characters(s),
       Var::Bytes(b) => b.len() as i64,
       _ => return Err(fail("Count", "input type mismatch")),
     }))
@@ -981,10 +991,14 @@ const SCALARS: &[TypeName] = &[
   TypeName::String,
 ];
 
-/// A text of up to 18 digits and nothing else, which cannot overflow: most
-/// texts that are an Int.
-fn decimal(text: &str) -> Option<i64> {
-  let digits = text.as_bytes();
+/// A text of up to 18 digits, with a sign before them or not, and nothing
+/// else, which cannot overflow: most texts that are an Int.
+#[inline]
+pub(crate) fn decimal(text: &str) -> Option<i64> {
+  let (digits, negative) = match text.as_bytes() {
+    [b'-', digits @ ..] => (digits, true),
+    digits => (digits, false),
+  };
   if digits.is_empty() || digits.len() > 18 {
     return None;
   }
@@ -996,7 +1010,19 @@ fn decimal(text: &str) -> Option<i64> {
     }
     n = n * 10 + i64::from(digit);
   }
-  Some(n)
+  Some(if negative { -n } else { n })
+}
+
+/// A text as a Float, or `None`. One that is a whole number with up to 15
+/// digits is that number exactly (from Gemini's entry, dc86d09); not `-0`.
+pub(crate) fn float_of(text: &str) -> Option<f64> {
+  if text.len() <= 15
+    && let Some(n) = decimal(text)
+    && n != 0
+  {
+    return Some(n as f64);
+  }
+  text.trim().parse().ok()
 }
 
 pub struct ToIntOp;
@@ -1056,9 +1082,9 @@ impl PureOp for ToFloatOp {
       Var::Int(i) => *i as f64,
       Var::Float(f) => *f,
       Var::Bool(b) => f64::from(u8::from(*b)),
-      Var::String(s) => match s.trim().parse() {
-        Ok(f) => f,
-        Err(_) => return Err(fail("ToFloat", &format!("{s:?} is not a Float"))),
+      Var::String(s) => match float_of(s) {
+        Some(f) => f,
+        None => return Err(fail("ToFloat", &format!("{s:?} is not a Float"))),
       },
       _ => return Err(fail("ToFloat", "input type mismatch")),
     }))
@@ -1084,9 +1110,9 @@ impl PureOp for ParseFloatOp {
   }
   fn apply(input: &Var) -> Result<Var> {
     match input {
-      Var::String(s) => match s.trim().parse() {
-        Ok(f) => Ok(Var::Float(f)),
-        Err(_) => Err(fail("ParseFloat", &format!("{s:?} is not a Float"))),
+      Var::String(s) => match float_of(s) {
+        Some(f) => Ok(Var::Float(f)),
+        None => Err(fail("ParseFloat", &format!("{s:?} is not a Float"))),
       },
       _ => Err(fail("ParseFloat", "input is not a string")),
     }
@@ -1526,5 +1552,71 @@ fn not_admitted<P: Narrowing>(
   match default {
     Some(default) => Ok(default.get(ctx)),
     None => Err(P::reject(input)),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn texts_are_the_numbers_the_standard_parser_finds() {
+    for text in [
+      "",
+      "-",
+      "+",
+      "0",
+      "-0",
+      "+0",
+      "00",
+      "-00",
+      "7",
+      "-7",
+      "+7",
+      " 7",
+      "7 ",
+      "--7",
+      "1.5",
+      "-1.5",
+      "1e3",
+      "x",
+      "7x",
+      "-x",
+      "٣",
+      "inf",
+      "NaN",
+      "999999999999999",
+      "-99999999999999",
+      "9999999999999999",
+      "900719925474099",
+      "9007199254740993",
+      "999999999999999999",
+      "-999999999999999999",
+      "1000000000000000000",
+      "9223372036854775807",
+      "-9223372036854775808",
+      "9223372036854775808",
+    ] {
+      if let Some(n) = decimal(text) {
+        assert_eq!(text.parse(), Ok(n), "{text:?}");
+      }
+      let same = |x: f64, y: f64| x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan();
+      match (float_of(text), text.trim().parse()) {
+        (Some(x), Ok(y)) => assert!(same(x, y), "{text:?}: {x} and {y}"),
+        (None, Err(_)) => {}
+        (x, y) => panic!("{text:?}: {x:?} and {y:?}"),
+      }
+    }
+    assert_eq!((decimal("-12"), decimal("12")), (Some(-12), Some(12)));
+  }
+
+  #[test]
+  fn characters_are_counted_alike_in_long_and_short_texts() {
+    for part in ["a", "é", "日本", "a\u{10ffff}b", ""] {
+      for n in 0..40 {
+        let text = part.repeat(n);
+        assert_eq!(characters(&text), text.chars().count() as i64);
+      }
+    }
   }
 }

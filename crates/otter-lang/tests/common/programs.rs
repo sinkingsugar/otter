@@ -110,6 +110,8 @@ struct Body<'a> {
   framed: bool,
   /// Without `Update` of a key, which came with this test.
   old: bool,
+  /// Only numbers, so that nothing has to be released when a call ends.
+  plain: bool,
   out: String,
 }
 
@@ -125,10 +127,29 @@ impl Body<'_> {
     self.out += "\n";
   }
 
+  fn any_type(&mut self) -> Ty {
+    let kinds = match (self.plain, self.old) {
+      (true, _) => 2,
+      (_, true) => 5,
+      _ => TYPES.len(),
+    };
+    self.rng.pick(&TYPES[..kinds])
+  }
+
   /// Something of the type to read: a name, or a literal.
   fn value(&mut self, scope: &Scope, ty: Ty) -> String {
     let names = scope.of(ty);
     if names.is_empty() || ty != Ty::Table && self.rng.chance(10) {
+      if ty == Ty::Text && self.rng.chance(60) {
+        let texts = [
+          "\"\"",
+          "\"-12\"",
+          "\"é ba\"",
+          "\"abcdefghijklmnopq\"",
+          "\"ba\"",
+        ];
+        return self.rng.pick(&texts).to_string();
+      }
       return ty.literal().to_string();
     }
     self.rng.pick(&names)
@@ -159,7 +180,15 @@ impl Body<'_> {
     self.calls -= 1;
     let f = self.rng.pick(&fits);
     let signature = self.functions[f].clone();
-    let input = self.value(scope, signature.input);
+    let mut input = self.value(scope, signature.input);
+    if signature.input == Ty::Int && self.rng.chance(40) {
+      // Made on the way into the call.
+      let (op, by) = (
+        self.rng.pick(&["Add", "Subtract", "Multiply"]),
+        self.number(scope, Ty::Int),
+      );
+      input += &format!(" | Math.{op}({by})");
+    }
     let mut text = format!("{input} | F{f}(d: e");
     for (i, ty) in signature.params.iter().enumerate() {
       text += &format!(" p{i}: {}", self.value(scope, *ty));
@@ -217,7 +246,11 @@ impl Body<'_> {
   }
 
   fn statement(&mut self, scope: &mut Scope, nest: usize) {
-    match self.rng.below(if nest > 0 { 32 } else { 24 }) {
+    let mut which = self.rng.below(if nest > 0 { 38 } else { 30 });
+    if self.plain && !matches!(which, 0..=3 | 5..=8 | 22 | 23 | 28..=36) {
+      which = self.rng.below(9);
+    }
+    match which {
       0 | 1 => {
         // Division by zero, and overflow through repeated products.
         let ops = [
@@ -248,7 +281,7 @@ impl Body<'_> {
         let (value, ty) = match self.rng.below(8) {
           // Something of any type where a number is expected.
           5 | 6 => {
-            let (given, ty) = (self.rng.pick(&TYPES), self.rng.pick(&TYPES[..2]));
+            let (given, ty) = (self.any_type(), self.rng.pick(&TYPES[..2]));
             let given = self.value(scope, given);
             let any = if self.rng.chance(50) {
               format!("{given} | ToAny")
@@ -450,7 +483,7 @@ impl Body<'_> {
       }
       22 => self.line("m | Math.Add(1) | Update(m)"),
       23 => {
-        let ty = self.rng.pick(&TYPES);
+        let ty = self.any_type();
         let named = scope.mutable(ty);
         if named.is_empty() {
           let value = self.value(scope, ty);
@@ -472,35 +505,244 @@ impl Body<'_> {
           self.bind(scope, ty, &value);
         }
       }
-      24 | 25 => {
-        let (test, ty) = (self.condition(scope), self.rng.pick(&TYPES));
+      24 => {
+        // Numbers and their texts, and texts that are numbers or not.
+        let texts = [
+          "\"-12\"",
+          "\" 7 \"",
+          "\"007\"",
+          "\"-0\"",
+          "\"1e3\"",
+          "\"x\"",
+          "\"-\"",
+          "\"123456789012345678\"",
+          "\"-1234567890123456789\"",
+          "\"99999999999999999999\"",
+          "\"900719925474099\"",
+          "\"9007199254740993\"",
+          "\"2.50\"",
+        ];
+        let (text, x) = (self.rng.pick(&texts), self.value(scope, Ty::Int));
+        let f = self.value(scope, Ty::Float);
+        let (value, ty) = match self.rng.below(6) {
+          0 => (format!("{text} | ToInt"), Ty::Int),
+          1 => (format!("{text} | ToFloat"), Ty::Float),
+          2 => (format!("{f} | ToString | ToFloat"), Ty::Float),
+          3 => (
+            format!("{x} | Math.Multiply(-1001) | ToString | ToInt"),
+            Ty::Int,
+          ),
+          4 => (format!("{x} | Math.Multiply(1.0) | ToString"), Ty::Text),
+          _ => (format!("{x} | ToString | ToFloat | ToString"), Ty::Text),
+        };
+        self.bind(scope, ty, &value);
+      }
+      25 => {
+        // A text told apart among several, of the same length and others.
+        let (t, n) = (self.value(scope, Ty::Text), self.number(scope, Ty::Int));
+        let value = format!(
+          "{t} | Match([\"ab\" {{1}} \"ba\" {{{n}}} \"\" {{3}} \"r\" {{4}} \"-12\" {{5}} \"abcdefghijklmnopq\" {{6}}] default: {{7}})"
+        );
+        self.bind(scope, Ty::Int, &value);
+      }
+      26 => {
+        // A record's text and number set in a loop, and read back: what one
+        // round leaves behind is reused by the next.
+        let (i, n, r) = (self.name(), self.name(), self.name());
+        let (record, times) = (self.value(scope, Ty::Record), self.rng.below(5));
+        let from = self.rng.pick(&["0", "8", "-2", "98"]);
+        self.line(&format!("{record} | Var({r})"));
+        self.line(&format!("{from} | Var({i})"));
+        self.line(&format!("0 | Var({n})"));
+        self.line("Repeat({");
+        let kept = self.rng.chance(30).then(|| self.name());
+        let text = self.name();
+        // Now and then the text of before the loop, or one with two names.
+        let outside = self.rng.chance(20);
+        let made = format!("{i} | ToString = {text}");
+        if outside {
+          let at = self.out.rfind("  Repeat({").expect("just written");
+          self.out.insert_str(at, &format!("  {made}\n"));
+        } else {
+          self.line(&made);
+        }
+        let again = self.rng.chance(20).then(|| self.name());
+        if let Some(again) = &again {
+          self.out.pop();
+          if outside {
+            self.line("");
+            self.line(&format!("{text} = {again}"));
+          } else {
+            self.out += &format!(" = {again}\n");
+          }
+        }
+        if self.old || self.rng.chance(50) {
+          let a = self
+            .rng
+            .pick(&[i.clone(), format!("{r}.a"), format!("{r}.a")]);
+          self.line(&format!("{{a: {a} b: {r}.b c: {text}}} | Update({r})"));
+        } else {
+          self.line(&format!("{text} | Update({r} \"c\")"));
+        }
+        if let Some(again) = &again {
+          self.line(&format!("{again} | Count | Math.Add({n}) | Update({n})"));
+          self.line(&format!("{again} | ToInt | Math.Add({n}) | Update({n})"));
+        }
+        if let Some(kept) = &kept {
+          // Read once more: it is not the record's alone.
+          self.line(&format!("{text} | Count = {kept}"));
+          self.line(&format!("{kept} | Math.Add({n}) | Update({n})"));
+        }
+        if self.rng.chance(30) {
+          let q = self.name();
+          self.line(&format!("{r} = {q}"));
+          self.line(&format!("{{a: 0 b: 0.0 c: \"zz\"}} | Update({r})"));
+          self.line(&format!("{q}.c | ToInt | Math.Add({n}) | Update({n})"));
+        } else {
+          self.line(&format!("{r}.c | ToInt | Math.Add({n}) | Update({n})"));
+          self.line(&format!("{r}.c | Count | Math.Add({n}) | Update({n})"));
+        }
+        self.line(&format!("Math.Inc({i})"));
+        self.line(&format!("}} times: {times})"));
+        scope.names.push((Ty::Int, n));
+        scope.names.push((Ty::Record, r));
+      }
+      27 => {
+        // The parts of a text, counted.
+        let (t, by) = (
+          self.value(scope, Ty::Text),
+          self.rng.pick(&["b", "a", "é", "-1"]),
+        );
+        let (n, p) = (self.name(), self.name());
+        self.line(&format!("0 | Var({n})"));
+        self.line(&format!("{t} | String.Split(\"{by}\") | ForEach({p} {{"));
+        self.line(&format!(
+          "{p} | Count | Math.Add({n}) | Math.Add(10) | Update({n})"
+        ));
+        self.line("})");
+        scope.names.push((Ty::Int, n));
+      }
+      28 | 29 if self.old || self.plain || self.rng.chance(60) => {
+        // Arithmetic in one line, long enough to be chained, and a loop that
+        // ends in it.
+        let (x, n) = (self.value(scope, Ty::Int), self.name());
+        let (y, times) = (self.value(scope, Ty::Int), self.rng.below(5));
+        self.line(&format!("{x} | Var({n})"));
+        self.line("Repeat({");
+        let mut value = n.clone();
+        for _ in 0..1 + self.rng.below(5) {
+          let op = self.rng.pick(&["Add", "Subtract", "Multiply", "Mod"]);
+          let by = match self.rng.below(3) {
+            0 => y.clone(),
+            1 => n.clone(),
+            _ => self.rng.pick(&["2", "-3", "7", "4000000000"]).to_string(),
+          };
+          value += &format!(" | Math.{op}({by})");
+        }
+        self.line(&format!("{value} | Update({n})"));
+        if self.rng.chance(30) {
+          self.line(&format!(
+            "{n} | Math.Add(1) | When({{IsMore(5)}} {{Math.Inc({n})}})"
+          ));
+        }
+        self.line(&format!("}} times: {times})"));
+        scope.names.push((Ty::Int, n));
+      }
+      28 | 29 => {
+        // A table grown past where it is searched in order, in one order of
+        // keys or another, read in key order now and then on the way.
+        let (t, i, n) = (self.name(), self.name(), self.name());
+        // Sometimes past where its order is a tree, its least key read after
+        // each addition or a few.
+        let by_turns = self.rng.chance(25);
+        let (count, keys) = match by_turns {
+          true => (120 + self.rng.below(100), 331),
+          false => (12 + self.rng.below(24), 37),
+        };
+        let (step, offset) = (self.rng.pick(&[1, 7, keys - 1]), self.rng.below(40));
+        let start = self.value(scope, Ty::Table);
+        self.line(&format!("{start} | Var({t})"));
+        self.line(&format!("0 | Var({i})"));
+        self.line(&format!("1 | Var({n})"));
+        self.line("Repeat({");
+        let key = self.name();
+        self.line(&format!(
+          "[\"k\" ({i} | Math.Multiply({step}) | Math.Add({offset}) | Math.Mod({keys}))] | String.Format = {key}"
+        ));
+        self.line(&format!("{i} | Update({t} {key})"));
+        self.line(&format!("Math.Inc({i})"));
+        let (v, k) = (self.name(), self.name());
+        let read = format!(
+          "{t} | ForEach({v} {k} {{ [{n} {k} {v}] | String.Format | Count | Math.Add({n}) | Math.Multiply(3) | Math.Mod(10007) | Update({n}) }})"
+        );
+        if by_turns {
+          let every = self.rng.pick(&[1, 1, 2, 17]);
+          self.line(&format!("{i} | Math.Mod({every}) | When({{Is(0)}} {{"));
+          self.line(&format!(
+            "[{n} ({t} | LeastKey)] | String.Format | Count | Math.Add({n}) | Math.Mod(10007) | Update({n})"
+          ));
+          self.line("})");
+        }
+        if self.rng.chance(30) {
+          let shared = self.name();
+          self.line(&format!("{i} | Math.Mod(11) | When({{Is(5)}} {{"));
+          self.line(&format!("{t} | Var({shared})"));
+          self.line(&format!("-1 | Update({shared} \"k\")"));
+          self.line(&read);
+          self.line("})");
+        }
+        self.line(&format!("}} times: {count})"));
+        self.line(&read);
+        let missing = self.rng.below(40);
+        let found = self.name();
+        self.line(&format!(
+          "{t} | Take(\"k{missing}\") | ToAny | ExpectInt(default: -5) = {found}"
+        ));
+        scope.names.push((Ty::Int, n));
+        scope.names.push((Ty::Int, found));
+        scope.names.push((Ty::Table, t.clone()));
+        scope.mutable.push((Ty::Table, t));
+      }
+      30 | 31 => {
+        let (test, ty) = (self.condition(scope), self.any_type());
         let ty = if ty == Ty::Table { Ty::Int } else { ty };
         let n = self.name();
         self.line(&format!("If({{{test}}} {{"));
         self.branch(scope, nest, Some(ty));
         self.line("} {");
         self.branch(scope, nest, Some(ty));
-        self.line(&format!("}}) = {n}"));
+        // Sometimes read where the two ways meet.
+        let read = match ty {
+          Ty::Int if self.rng.chance(40) => {
+            let by = self.number(scope, Ty::Int);
+            format!(
+              " | Math.{}({by})",
+              self.rng.pick(&["Add", "Subtract", "Multiply"])
+            )
+          }
+          _ => String::new(),
+        };
+        self.line(&format!("}}){read} = {n}"));
         scope.names.push((ty, n));
       }
-      26 => {
+      32 => {
         let test = self.condition(scope);
         self.line(&format!("When({{{test}}} {{"));
         self.branch(scope, nest, None);
         self.line("})");
       }
-      27 => {
+      33 => {
         let (x, n) = (self.value(scope, Ty::Int), self.number(scope, Ty::Int));
         let value = format!("{x} | Match([1 {{10}} 2 {{{n}}}] default: {{Math.Add(3)}})");
         self.bind(scope, Ty::Int, &value);
       }
-      28 => {
+      34 => {
         let times = self.rng.below(4);
         self.line("Repeat({");
         self.branch(scope, nest, None);
         self.line(&format!("}} times: {times})"));
       }
-      29 | 30 => {
+      35 | 36 => {
         // A loop on a condition; now and then one that starts with another.
         let (i, times) = (self.name(), self.rng.below(4));
         self.line(&format!("0 | Var({i})"));
@@ -550,11 +792,20 @@ pub fn generate(seed: u64, old: bool) -> String {
   let mut rng = Rng::new(seed);
   let count = 1 + rng.below(4);
   let framed = rng.chance(10);
-  let kinds = if old { &TYPES[..5] } else { &TYPES[..] };
+  let plain = rng.chance(25);
+  let kinds = match (plain, old) {
+    (true, _) => &TYPES[..2],
+    (_, true) => &TYPES[..5],
+    _ => &TYPES[..],
+  };
   let mut functions: Vec<Signature> = Vec::new();
   for f in 0..count {
     let output = [Ty::Int, Ty::Int, Ty::Float, Ty::Text, Ty::Record, Ty::Ints][rng.below(6)];
     let input = [Ty::Int, Ty::Int, Ty::Float, Ty::Text, Ty::Record][rng.below(5)];
+    let (input, output) = match plain {
+      true => (rng.pick(kinds), rng.pick(kinds)),
+      false => (input, output),
+    };
     let params = (0..rng.below(5)).map(|_| rng.pick(kinds)).collect();
     functions.push(Signature {
       input: if f == 0 { Ty::Int } else { input },
@@ -568,6 +819,9 @@ pub fn generate(seed: u64, old: bool) -> String {
     text += &format!("  k | Math.Add({i}) | Update(k)\n");
   }
   text += "  k | Math.Subtract(h)\n})\n";
+  if !old {
+    text += "@fn(LeastKey input: Table output: String params: {} {\n  ForEach(v k { k | Return })\n  \"\"\n})\n";
+  }
   for (f, signature) in functions.iter().enumerate() {
     // Some bodies name their input, some use it as it is.
     let input = if rng.chance(70) { "x" } else { "input" };
@@ -585,6 +839,7 @@ pub fn generate(seed: u64, old: bool) -> String {
       calls,
       framed,
       old,
+      plain,
       out: String::new(),
     };
     if input == "x" {
@@ -599,7 +854,7 @@ pub fn generate(seed: u64, old: bool) -> String {
     let base = body.value(&scope, signature.output);
     body.line(&base);
     body.line("} {");
-    if !old {
+    if !old && !plain {
       // The table type has no literal: every scope has one to start from.
       body.line("{} | Var(t0)");
       scope.names.push((Ty::Table, "t0".into()));

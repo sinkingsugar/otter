@@ -57,3 +57,37 @@ impl Hasher for Digest {
     hasher.finish()
   }
 }
+
+/// A 32-bit hash of a short text, made for speed: two multiplications for up
+/// to 16 bytes. Texts with one hash are easy to make up, so what uses it has
+/// to bear them (`var::Index`).
+#[inline]
+pub(crate) fn short(text: &[u8]) -> u32 {
+  const A: u64 = 0xa076_1d64_78bd_642f;
+  const B: u64 = 0xe703_7ed1_a0b4_28db;
+  /// Every bit of the product of the two.
+  fn mix(x: u64, y: u64) -> u64 {
+    let product = u128::from(x) * u128::from(y);
+    product as u64 ^ (product >> 64) as u64
+  }
+  let word = |at: &[u8]| u64::from_le_bytes(*at.first_chunk().expect("eight bytes"));
+  let half = |at: &[u8]| u64::from(u32::from_le_bytes(*at.first_chunk().expect("four bytes")));
+  let mut hash = text.len() as u64 ^ B;
+  let mut rest = text;
+  while rest.len() > 16 {
+    hash = mix(word(rest) ^ A, word(&rest[8..]) ^ hash);
+    rest = &rest[16..];
+  }
+  let end = rest.len();
+  // The first and the last bytes, which overlap in the middle.
+  let (x, y) = match end {
+    8.. => (word(rest), word(&rest[end - 8..])),
+    4.. => (half(rest), half(&rest[end - 4..])),
+    1.. => (
+      u64::from(rest[0]),
+      u64::from(rest[end / 2]) << 8 | u64::from(rest[end - 1]),
+    ),
+    0 => (0, 0),
+  };
+  (mix(mix(x ^ A, y ^ hash), B) >> 16) as u32
+}

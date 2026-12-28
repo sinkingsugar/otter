@@ -654,3 +654,292 @@ fn a_long_straight_line_stops_at_the_exact_unit() {
 fn an_instruction_of_a_flow_is_48_bytes() {
   assert_eq!(size_of::<Op>(), 48);
 }
+
+#[test]
+fn texts_are_equal_when_their_bytes_are() {
+  for len in 0..40 {
+    let text: String = ('a'..='z').cycle().take(len).collect();
+    let x = Var::string(&text);
+    // SAFETY: values of the test.
+    unsafe {
+      assert!(equal(&x, &Var::string(&text)) && equal(&x, &x));
+      assert!(!equal(&x, &Var::string(&format!("{text}."))) && !equal(&x, &Var::None));
+      for i in 0..len {
+        let mut other = text.clone().into_bytes();
+        other[i] = b'.';
+        let other = Var::string(std::str::from_utf8(&other).expect("ASCII"));
+        assert!(!equal(&x, &other), "{len}, {i}");
+      }
+    }
+  }
+}
+
+/// A text put at the end of itself and of others; the ones it was made of
+/// stay as they were.
+#[test]
+fn a_text_grows_without_changing_what_shares_it() {
+  let shared = Var::string("ab");
+  let mut locals = vec![shared.clone(), Var::string("é")];
+  let ops = [
+    Op::get(Local(0)),
+    Op::Append(Local(0)),
+    Op::Append(Local(1)),
+  ];
+  let out = value(ops, Var::None, &mut locals).unwrap();
+  assert_eq!(out, shared, "passed through as it was");
+  assert_eq!(locals, [Var::string("abab"), Var::string("éab")]);
+  let failed = value(
+    [Op::Append(Local(0))],
+    Var::Int(1),
+    &mut vec![Var::string("")],
+  );
+  assert!(failed.unwrap_err().to_string().contains("not a string"));
+}
+
+/// The register code of a flow, for `locals` slots and its temporary.
+fn code(ops: Vec<Op>, locals: usize) -> Vec<Ins> {
+  flow(ops).program(locals + 1).program.code.clone()
+}
+
+/// A loop's jump back trusts its counter to be an Int only when the loop is
+/// entered by its test alone. The first has a jump into it from after its
+/// end, with the counter none by then
+/// (.agent-handoffs/reviews/2026-12-28-9220729-astra-vpv5.md, F1); in the
+/// second the engine goes on in the middle; in the third the counter is set.
+#[test]
+fn a_loop_entered_past_its_test_looks_at_its_counter() {
+  let entered_from_after = || {
+    vec![
+      Op::Const(Var::Int(0)),
+      Op::Set(Local(0), Kind::Any, false),
+      Op::LoopTest(Local(0), 5),
+      Op::Inc(Local(1)),
+      Op::Jump(2),
+      Op::Const(Var::None),
+      Op::Set(Local(0), Kind::Any, false),
+      Op::Jump(3),
+    ]
+  };
+  let resumed = vec![
+    Op::LoopTest(Local(0), 4),
+    Op::Fallback,
+    Op::Inc(Local(1)),
+    Op::Jump(0),
+  ];
+  let set = vec![
+    Op::Pass,
+    Op::LoopTest(Local(0), 5),
+    Op::Const(Var::Int(0)),
+    Op::Set(Local(0), Kind::Int, false),
+    Op::Jump(1),
+  ];
+  let whole = vec![
+    Op::LoopTest(Local(0), 3),
+    Op::Inc(Local(1)),
+    Op::Jump(0),
+    Op::get(Local(1)),
+  ];
+  let count = |ops: Vec<Op>, wanted| code(ops, 2).iter().filter(|i| i.code == wanted).count();
+  for ops in [entered_from_after(), resumed, set] {
+    assert_eq!(count(ops.clone(), Code::LoopBackInt), 0);
+    assert_eq!(count(ops, Code::LoopBack), 1);
+  }
+  assert_eq!(count(whole, Code::LoopBackInt), 1);
+  // Its checked jump back finds that there is no Int.
+  let mut locals = vec![Var::None, Var::Int(0)];
+  let failed = value(entered_from_after(), Var::None, &mut locals).unwrap_err();
+  assert!(
+    failed.to_string().contains("times is not an Int"),
+    "{failed}"
+  );
+  assert_eq!(locals[1], Var::Int(1));
+}
+
+/// Were the translator to trust it all the same, the verifier would say so.
+#[test]
+#[cfg(any(debug_assertions, feature = "output-checks"))]
+fn the_verifier_follows_every_way_to_a_trusted_counter() {
+  use super::verify::{Bounds, verify};
+  // Two loops, each with a way in that its test does not see.
+  let jumped = vec![
+    Op::LoopTest(Local(0), 3),
+    Op::Inc(Local(1)),
+    Op::Jump(0),
+    Op::Const(Var::None),
+    Op::Set(Local(0), Kind::Any, false),
+    Op::Jump(1),
+  ];
+  let started = vec![
+    Op::LoopTest(Local(0), 3),
+    Op::Inc(Local(1)),
+    Op::Jump(0),
+    Op::get(Local(1)),
+  ];
+  for (ops, start, fails) in [
+    (jumped, None, true),
+    (started.clone(), Some(1), true),
+    (started, None, false),
+  ] {
+    let flow = flow(ops);
+    let program = &flow.program(3).program;
+    let mut trusting = Program::default();
+    trusting.code = program.code.clone();
+    trusting.at = program.at.clone();
+    trusting.consts = program.consts.clone();
+    let back = |i: &&mut Ins| matches!(i.code, Code::LoopBack | Code::LoopBackInt);
+    trusting.code.iter_mut().find(back).expect("a loop").code = Code::LoopBackInt;
+    let starts: Vec<usize> = [0].into_iter().chain(start).collect();
+    let bounds = Bounds {
+      frame: 3,
+      mesh: 0,
+      starts: &starts,
+      ir: &flow.code,
+    };
+    let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      verify(&trusting, 0, &bounds);
+    }));
+    assert_eq!(verified.is_err(), fails, "started at {starts:?}");
+  }
+}
+
+/// `{n: r.n s: made} | Update(r)` takes the value out of the slot it is in, by
+/// that slot's name or by another, when nothing reads it again: `SetSlot`
+/// says so.
+#[test]
+fn a_record_takes_the_value_of_a_slot_nothing_reads_again() {
+  let record = || table(vec![("n", Var::Int(1)), ("s", Var::string("old"))]).into_struct_tables();
+  let shape = record().as_table().and_then(Table::shape).expect("fixed");
+  let ops = |named: bool, read_again: bool| {
+    let text = if named { 3 } else { 1 };
+    let mut ops = vec![
+      Op::Const(Var::Int(7)),
+      Op::SeqMake(vec![int(1), int(2)]),
+      Op::Set(Local(1), Kind::Any, true),
+    ];
+    if named {
+      ops.extend([Op::get(Local(1)), Op::Set(Local(3), Kind::Any, true)]);
+    }
+    ops.extend([
+      Op::get(Local(0)),
+      Op::TakeSlot(0, Kind::Int),
+      Op::Set(Local(2), Kind::Int, true),
+      Op::TableMake(
+        shape,
+        vec![Operand::Bound(Local(2)), Operand::Bound(Local(text))],
+      ),
+      Op::Set(Local(0), Kind::Any, false),
+      if read_again {
+        Op::get(Local(text))
+      } else {
+        Op::Const(Var::None)
+      },
+    ]);
+    ops
+  };
+  for (named, read_again) in [(false, false), (true, false), (false, true), (true, true)] {
+    let code = code(ops(named, read_again), 4);
+    let sets: Vec<_> = code.iter().filter(|i| i.code == Code::SetSlot).collect();
+    let [set] = sets[..] else {
+      panic!("one entry is set: {code:?}")
+    };
+    let why = format!("another name: {named}, read again: {read_again}");
+    assert_eq!(set.x, u8::from(!read_again), "{why}");
+    let mut locals = vec![record(), Var::None, Var::None, Var::None];
+    let out = value(ops(named, read_again), Var::None, &mut locals).unwrap();
+    let made = Var::seq(vec![Var::Int(1), Var::Int(2)]);
+    assert_eq!(
+      out,
+      if read_again { made.clone() } else { Var::None },
+      "{why}"
+    );
+    assert_eq!(
+      locals[0],
+      table(vec![("n", Var::Int(1)), ("s", made)]),
+      "{why}"
+    );
+  }
+}
+
+/// What a run was given is copied into the record: it is not a slot's own.
+#[test]
+fn a_record_copies_what_its_run_was_given() {
+  let fields =
+    || vec![table(vec![("n", Var::Int(1)), ("s", Var::string("old"))]).into_struct_tables()];
+  let Var::Table(record) = &fields()[0] else {
+    unreachable!()
+  };
+  let shape = record.shape().expect("fixed");
+  let made = |read_again: bool| {
+    let mut ops = vec![
+      Op::Set(Local(1), Kind::Any, true),
+      Op::Const(Var::None),
+      Op::TableMake(
+        shape,
+        vec![Operand::Bound(Local(2)), Operand::Bound(Local(1))],
+      ),
+      Op::Set(Local(0), Kind::Any, false),
+    ];
+    // The entry kept: `{n: r.n s: new} | Update(r)`.
+    let keep = [
+      Op::get(Local(0)),
+      Op::TakeSlot(0, Kind::Int),
+      Op::Set(Local(2), Kind::Int, true),
+    ];
+    ops.splice(1..1, keep);
+    ops.push(match read_again {
+      true => Op::get(Local(1)),
+      false => Op::Const(Var::None),
+    });
+    ops
+  };
+  for read_again in [false, true] {
+    let mut locals = fields();
+    locals.extend([Var::None, Var::None]);
+    let new: Arc<str> = Arc::from("new");
+    let out = value(made(read_again), Var::from_string(new.clone()), &mut locals).unwrap();
+    let wanted = if read_again {
+      Var::string("new")
+    } else {
+      Var::None
+    };
+    assert_eq!(out, wanted);
+    let record = table(vec![("n", Var::Int(1)), ("s", Var::string("new"))]);
+    assert_eq!(locals[0], record);
+    drop((out, locals));
+    assert_eq!(Arc::strong_count(&new), 1);
+  }
+}
+
+/// Arithmetic that hands its Int on in a register gives what the same does
+/// slot by slot: at every overflow, and when a value is not the Int compose
+/// said.
+#[test]
+fn chained_arithmetic_is_the_same_as_step_by_step() {
+  let numbers = [0, 1, -1, 7, i64::MAX, i64::MIN, 1 << 40, -(1 << 40)];
+  let ops = [BinOp::Add, BinOp::Subtract, BinOp::Multiply, BinOp::Mod];
+  for x in numbers
+    .map(Var::Int)
+    .into_iter()
+    .chain([Var::Float(1.5), Var::None])
+  {
+    for (first, second) in ops.iter().flat_map(|a| ops.iter().map(move |b| (*a, *b))) {
+      for y in [3, -3, 1 << 33] {
+        let other = Operand::Bound(Local(0));
+        let chain = [
+          Op::Arith(first, int(y), Kind::Int),
+          Op::Arith(second, other.clone(), Kind::Int),
+          Op::Arith(first, int(5), Kind::Int),
+          Op::Compare(Cmp::Less, int(9), Kind::Int),
+          Op::JumpIfNot(6),
+          Op::Const(Var::Int(1)),
+        ];
+        let mut locals = vec![Var::Int(12)];
+        let joined = value(chain.clone(), x.clone(), &mut locals).map_err(|e| e.to_string());
+        crate::vm::code::literal(true);
+        let single = value(chain, x.clone(), &mut locals).map_err(|e| e.to_string());
+        crate::vm::code::literal(false);
+        assert_eq!(joined, single, "{x} {} {y} {}", first.name(), second.name());
+      }
+    }
+  }
+}

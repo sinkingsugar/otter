@@ -24,6 +24,11 @@
 //!   are borrowed for the run, the stack is the run's own. No reference into
 //!   a slot outlives the operation that made it, and where one value may be
 //!   part of another that is written over, both go as pointers.
+//! - *Counters*: the slot of a `LoopBackInt` holds an Int. The translator
+//!   makes one only for a loop that is entered by its `LoopTest`, which found
+//!   an Int there, and nowhere else, not by a jump from outside nor by the
+//!   engine, and in which nothing writes the slot (`Translator::counts`).
+//!   `verify` follows every way back from it in the register code.
 //! - *Loans*: a slot can hold the bits of a value another slot owns. It is
 //!   not released but overwritten with none, by its reader (`BORROWED`), at
 //!   the end of the call it was lent to (`Site::lent`), or by a failure
@@ -31,7 +36,9 @@
 //!
 //! The hot instructions test the tags of what they read; anything unexpected
 //! goes to `slow`, which does the same instruction in full. So a wrong type
-//! from compose is slower, never a misread value.
+//! from compose is slower, never a misread value. An Int just made is also in
+//! a register (`made`), and the next instruction, if it reads that, has it
+//! there (`code::chain`): the processor need not wait for its slot.
 //!
 //! **Fuel.** For a run without a limit the loop is compiled without any of
 //! this (`METERED`). With one, `rest` is what is left of the fuel once the
@@ -54,11 +61,11 @@ use crate::shards::math::{self, BinOp};
 use crate::shards::{data, iterate, values};
 use crate::stackless::EngineCalls;
 use crate::types::Shape;
-use crate::var::{Float4, Table, Var, assign, assign_copy_owning, copy, seq_mut};
+use crate::var::{Float4, Table, Var, assign, assign_copy_owning, assign_text, copy, seq_mut};
 
 use code::{
   At, BORROWED, Code, ENDS, FRAME, Framed, Ins, KIND_MASK, LENDS, NOTHING, OWNS, Program, RELEASES,
-  Ref, SEQUENCE, Site,
+  Ref, SEQUENCE, Site, TAIL, then,
 };
 use stack::{Activation, Stack};
 
@@ -330,7 +337,9 @@ impl Vm<'_> {
       // What it was reading may only be lent.
       let ins = &*self.pc;
       let reads = match ins.code {
-        Code::TakeLent | Code::TakeSlotLent => Some(ins.b),
+        Code::TakeLent | Code::TakeSlotLent | Code::ToInt | Code::ToFloat | Code::Count => {
+          Some(ins.b)
+        }
         Code::Assert | Code::JumpEqual | Code::EqualIntI | Code::NotEqualIntI => Some(ins.a),
         _ => None,
       };
@@ -424,6 +433,9 @@ unsafe fn site<'a>(program: *const Program, pc: *const Ins) -> &'a Site {
 /// one the commonest and a second the rest (`code::FIRST`).
 const DIRECT: bool = cfg!(direct_dispatch);
 
+/// Every instruction's output is checked (`check`), so none does two.
+const ONE_BY_ONE: bool = cfg!(any(debug_assertions, feature = "output-checks"));
+
 /// Runs until the code ends, fails, or runs out of its portion of fuel.
 ///
 /// # Safety
@@ -432,10 +444,15 @@ const DIRECT: bool = cfg!(direct_dispatch);
 #[inline(never)]
 unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> Exit {
   let (mut pc, mut base) = (vm.pc, vm.base);
-  // Kept in `vm` too, for what reads it there.
-  let mut sp = vm.sp;
   // A constant without a meter.
   let mut rest = if METERED { vm.rest } else { 0 };
+  // Kept in `vm` too, for what reads it there.
+  let mut sp = vm.sp;
+  // The Int the last instruction made, if it makes one: also in its slot.
+  // What the next one reads from here it does not wait for (`code::chain`).
+  // None is read before it is set: nothing enters the code, jumps or returns
+  // to an instruction that would (`verify`).
+  let mut made = 0i64;
   // SAFETY: throughout, places are inside their frames (`Vm::place`). A
   // write over a plain value drops nothing; the instructions that may find
   // another kind there release it.
@@ -474,7 +491,7 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
         }
         last = pc;
       }
-      let ins = &*pc;
+      let mut ins = &*pc;
       if CAREFUL {
         (vm.pc, vm.base, vm.rest) = (pc, base, rest);
         if !affordable(vm) {
@@ -519,15 +536,30 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
             continue 'run;
           }};
         }
-        macro_rules! int {
-          ($op:ident, $rhs:expr) => {{
-            let (Var::Int(x), Some(y)) = (&*slot!(ins.b), $rhs) else {
-              break 'slow;
-            };
-            let Some(z) = x.$op(y) else { break 'slow };
+        // An Int, or none if there is none: into `a`, and kept for the next
+        // instruction, which `$then` goes to.
+        macro_rules! makes {
+          ($int:expr, $then:expr) => {{
+            let Some(z) = $int else { break 'slow };
             std::ptr::write(slot!(ins.a), Var::Int(z));
-            next!()
+            made = z;
+            if DIRECT || CAREFUL || ONE_BY_ONE || ins.x & then::KNOWN == 0 {
+              next!()
+            }
+            $then
           }};
+        }
+        // The same of the Int the last one made.
+        macro_rules! chained {
+          ($op:ident, $rhs:expr, $then:expr) => {{
+            let Some(y) = $rhs else { break 'slow };
+            makes!(made.$op(y), $then)
+          }};
+        }
+        macro_rules! when_made {
+          ($op:tt) => {
+            if made $op i64::from(ins.b as i32) { jump!() } else { next!() }
+          };
         }
         macro_rules! as_float {
           ($r:expr) => {
@@ -583,56 +615,70 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
         macro_rules! returns {
           ($from:expr) => {{
             let from = $from;
-            let caller = &*sp.sub(1);
-            let call = &*caller.pc;
-            if ins.x | call.x != 0 || !copy_plain(caller.base.byte_add(call.c as usize), from) {
-              break 'slow;
+            macro_rules! return_to {
+              ($caller:expr) => {{
+                let caller: *mut Activation = $caller;
+                let Activation { pc: at, base: to } = *caller;
+                let call = &*at;
+                if !copy_plain(to.byte_add(call.c as usize), from) {
+                  break 'slow;
+                }
+                // Past the call and its site.
+                pc = at.add(2);
+                base = to;
+                sp = caller;
+                vm.sp = sp;
+                spend!(i64::from(call.fuel));
+                continue 'run;
+              }};
             }
-            let owed = call.fuel;
-            // Past the call and its site.
-            pc = caller.pc.add(2);
-            base = caller.base;
-            sp = sp.sub(1);
-            vm.sp = sp;
-            spend!(i64::from(owed));
-            continue 'run;
+            let mut caller = sp.sub(1);
+            let flags = (*(*caller).pc).x;
+            if ins.x | flags == 0 {
+              return_to!(caller)
+            }
+            if ins.x != 0 || flags != TAIL {
+              (vm.pc, vm.base) = (pc, base);
+              let owed = give_back(vm, ins, base);
+              (pc, base, sp) = (vm.pc, vm.base, vm.sp);
+              spend!(owed);
+              continue 'run;
+            }
+            // Callers that only return it as well are passed by, but for the
+            // last of them; not where each has to be paid for.
+            while !METERED && (*(*caller.sub(1)).pc).x == TAIL {
+              caller = caller.sub(1);
+            }
+            return_to!(caller)
           }};
         }
-        let first = if DIRECT {
-          ins.code
-        } else {
-          let first = code::FIRST[ins.code as usize];
-          // SAFETY: so is every entry, which its definition asserts.
-          std::hint::assert_unchecked(first as u8 <= code::OTHER as u8);
-          first
-        };
-        match first {
-          Code::AddInt => int!(checked_add, as_int!(ins.c)),
-          Code::AddIntI => int!(checked_add, Some(i64::from(ins.c as i32))),
-          Code::LessIntI => when_int!(<, Some(i64::from(ins.b as i32))),
-          Code::LessEqualIntI => when_int!(<=, Some(i64::from(ins.b as i32))),
-          Code::MoreIntI => when_int!(>, Some(i64::from(ins.b as i32))),
-          Code::MoreEqualIntI => when_int!(>=, Some(i64::from(ins.b as i32))),
-          Code::EqualIntI => when_int!(==, Some(i64::from(ins.b as i32))),
-          Code::NotEqualIntI => when_int!(!=, Some(i64::from(ins.b as i32))),
-          Code::LoopBack => {
-            let Var::Int(n) = &mut *slot!(ins.a) else {
-              break 'slow;
-            };
-            if *n > 0 {
-              *n -= 1;
+        macro_rules! loop_back {
+          () => {{
+            // SAFETY (*Counters*): it is an Int, whose number is eight bytes
+            // into it (`copy_plain`). In hand-written assembly of a loop of
+            // one addition, looking at the tag took 1.75 ns a round, not 1.40.
+            let n = slot!(ins.a).cast::<i64>().add(1);
+            let left = *n;
+            if left > 0 {
+              *n = left - 1;
               jump!()
             }
             next!()
-          }
-          Code::Copy => {
-            let (to, from) = (slot!(ins.a), place!(ins.b));
-            if !copy_plain(to, from) {
-              copy_into(to, from);
+          }};
+        }
+        // The next instruction is the loop's jump back.
+        macro_rules! then_loop_back {
+          () => {{
+            pc = pc.add(1);
+            if ONE_BY_ONE || CAREFUL {
+              continue 'run;
             }
-            next!()
-          }
-          Code::Inc => {
+            ins = &*pc;
+            loop_back!()
+          }};
+        }
+        macro_rules! inc {
+          ($then:expr) => {{
             let Var::Int(n) = &mut *place!(ins.a) else {
               break 'slow;
             };
@@ -640,11 +686,15 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
               break 'slow;
             };
             *n = m;
-            next!()
-          }
-          Code::Call => {
-            let to = slot!(ins.a);
-            let callee = pc.byte_offset(ins.b as i32 as isize);
+            $then
+          }};
+        }
+        // The call at `pc`, which `ins` may not be.
+        macro_rules! call {
+          () => {{
+            let call = &*pc;
+            let to = slot!(call.a);
+            let callee = pc.byte_offset(call.b as i32 as isize);
             let header = &*callee.sub(1);
             if sp == vm.room.sp_end || to.wrapping_byte_add(header.a as usize) > vm.room.end {
               break 'slow;
@@ -656,373 +706,573 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
             pc = callee;
             spend!(i64::from(header.c));
             continue 'run;
-          }
-          Code::Return => returns!(slot!(ins.b)),
-          Code::TakeSlot => {
-            let to = slot!(ins.a);
-            let Var::Table(entries) = &*place!(ins.b) else {
-              break 'slow;
-            };
-            let Some(item) = entries.slot(ins.c as usize) else {
-              break 'slow;
-            };
-            if item.is_plain() && (*to).is_plain() {
-              std::ptr::copy_nonoverlapping(item, to, 1);
-            } else {
-              copy_into(to, item);
-            }
-            next!()
-          }
-          Code::SetSlot => {
-            let from = place!(ins.b);
-            if METERED && vm.sized
-              || !set_slot_into(place!(ins.a), from, ins.x != 0, ins.c as usize)
-            {
-              break 'slow;
-            }
-            next!()
-          }
-          _ => {}
+          }};
         }
-        // The same value again: with `DIRECT` the two are one jump.
-        match ins.code {
-          Code::ReturnAny => returns!(place!(ins.b)),
-          Code::SubInt => int!(checked_sub, as_int!(ins.c)),
-          Code::MulInt => int!(checked_mul, as_int!(ins.c)),
-          Code::MulIntI => int!(checked_mul, Some(i64::from(ins.c as i32))),
-          Code::ModIntI => {
-            let Var::Int(x) = &*slot!(ins.b) else {
-              break 'slow;
-            };
-            // Above zero; the narrow division is the fast one.
-            let z = match u32::try_from(*x) {
-              Ok(x) => i64::from(x % ins.c.max(1)),
-              Err(_) => *x % i64::from(ins.c.max(1)),
-            };
-            std::ptr::write(slot!(ins.a), Var::Int(z));
-            next!()
+        'apart: {
+          macro_rules! int {
+            ($op:ident, $rhs:expr) => {{
+              let (Var::Int(x), Some(y)) = (&*slot!(ins.b), $rhs) else {
+                break 'slow;
+              };
+              makes!(x.$op(y), break 'apart)
+            }};
           }
-          Code::AddFloat => float!(+, as_float!(ins.c)),
-          Code::AddFloatK => float!(+, Some(constant!(ins.c))),
-          Code::SubFloat => float!(-, as_float!(ins.c)),
-          Code::MulFloat => float!(*, as_float!(ins.c)),
-          Code::MulFloatK => float!(*, Some(constant!(ins.c))),
-          Code::DivFloat => float!(/, as_float!(ins.c)),
-          Code::LessInt => when_int!(<, as_int!(ins.b)),
-          Code::LessEqualInt => when_int!(<=, as_int!(ins.b)),
-          Code::MoreInt => when_int!(>, as_int!(ins.b)),
-          Code::MoreEqualInt => when_int!(>=, as_int!(ins.b)),
-          Code::LessFloat => when_float!(<, as_float!(ins.b)),
-          Code::LessEqualFloat => when_float!(<=, as_float!(ins.b)),
-          Code::MoreFloat => when_float!(>, as_float!(ins.b)),
-          Code::MoreEqualFloat => when_float!(>=, as_float!(ins.b)),
-          Code::LessFloatK => when_float!(<, Some(constant!(ins.b))),
-          Code::LessEqualFloatK => when_float!(<=, Some(constant!(ins.b))),
-          Code::MoreFloatK => when_float!(>, Some(constant!(ins.b))),
-          Code::MoreEqualFloatK => when_float!(>=, Some(constant!(ins.b))),
-          Code::Jump => jump!(),
-          Code::LoopTest => {
-            let Var::Int(n) = &mut *slot!(ins.a) else {
-              break 'slow;
+          // One `match` of `$code`: the commonest instructions, and the arms given.
+          macro_rules! commonest_and {
+            ($code:expr, $($rest:tt)*) => {
+              match $code {
+                Code::AddInt => int!(checked_add, as_int!(ins.c)),
+                Code::AddIntI => int!(checked_add, Some(i64::from(ins.c as i32))),
+                Code::LessIntI => when_int!(<, Some(i64::from(ins.b as i32))),
+                Code::LessEqualIntI => when_int!(<=, Some(i64::from(ins.b as i32))),
+                Code::MoreIntI => when_int!(>, Some(i64::from(ins.b as i32))),
+                Code::MoreEqualIntI => when_int!(>=, Some(i64::from(ins.b as i32))),
+                Code::NotEqualIntI => when_int!(!=, Some(i64::from(ins.b as i32))),
+                Code::AddIntICall => {
+                  let Var::Int(x) = &*slot!(ins.b) else {
+                    break 'slow;
+                  };
+                  let Some(z) = x.checked_add(i64::from(ins.c as i32)) else {
+                    break 'slow;
+                  };
+                  std::ptr::write(slot!(ins.a), Var::Int(z));
+                  pc = pc.add(1);
+                  if ONE_BY_ONE || CAREFUL {
+                    continue 'run;
+                  }
+                  call!()
+                }
+                Code::AddIntILoop => {
+                  let Var::Int(x) = &*slot!(ins.b) else {
+                    break 'slow;
+                  };
+                  let Some(z) = x.checked_add(i64::from(ins.c as i32)) else {
+                    break 'slow;
+                  };
+                  std::ptr::write(slot!(ins.a), Var::Int(z));
+                  then_loop_back!()
+                }
+                Code::CopySlot => {
+                  let (to, from) = (slot!(ins.a), slot!(ins.b));
+                  if !copy_plain(to, from) {
+                    copy_into(to, from);
+                  }
+                  next!()
+                }
+                Code::IncLoop => inc!(then_loop_back!()),
+                Code::Call => call!(),
+                Code::Return => returns!(slot!(ins.b)),
+                Code::TakeSlot => {
+                  let to = slot!(ins.a);
+                  let Var::Table(entries) = &*place!(ins.b) else {
+                    break 'slow;
+                  };
+                  let Some(item) = entries.slot(ins.c as usize) else {
+                    break 'slow;
+                  };
+                  if !(*to).is_plain() || !copy_plain(to, item) {
+                    copy_into(to, item);
+                  }
+                  next!()
+                }
+                Code::SetSlot => {
+                  if METERED && vm.sized {
+                    break 'slow;
+                  }
+                  let (to, from) = (place!(ins.a), place!(ins.b));
+                  // A plain entry of a record nothing shares, overwritten.
+                  if let Var::Table(entries) = &mut *to
+                    && let Some(entry) = entries.sole_slot(ins.c as usize)
+                    && entry.is_plain()
+                    && copy_plain(entry, from)
+                  {
+                    next!()
+                  }
+                  if !set_slot_into(to, from, ins.x != 0, ins.c as usize) {
+                    break 'slow;
+                  }
+                  next!()
+                }
+                $($rest)*
+              }
             };
-            if *n > 0 {
-              *n -= 1;
+          }
+          if !DIRECT {
+            let first = code::FIRST[ins.code as usize];
+            // SAFETY: so is every entry, which its definition asserts.
+            std::hint::assert_unchecked(first as u8 <= code::OTHER as u8);
+            commonest_and!(first, _ => {});
+            // SAFETY: the others went their way: `FIRST` has each as itself.
+            std::hint::assert_unchecked(ins.code as u8 >= code::OTHER as u8);
+          }
+          commonest_and! {
+            ins.code,
+            Code::ReturnAny => returns!(place!(ins.b)),
+            Code::SubInt => int!(checked_sub, as_int!(ins.c)),
+            Code::MulInt => int!(checked_mul, as_int!(ins.c)),
+            Code::MulIntI => int!(checked_mul, Some(i64::from(ins.c as i32))),
+            Code::ModIntI => {
+              let Var::Int(x) = &*slot!(ins.b) else {
+                break 'slow;
+              };
+              makes!(Some(remainder(*x, ins.c)), break 'apart)
+            }
+            Code::AddIntC => chained!(checked_add, as_int!(ins.c), break 'apart),
+            Code::AddIntIC => chained!(checked_add, Some(i64::from(ins.c as i32)), break 'apart),
+            Code::SubIntC => chained!(checked_sub, as_int!(ins.c), break 'apart),
+            Code::MulIntC => chained!(checked_mul, as_int!(ins.c), break 'apart),
+            Code::MulIntIC => chained!(checked_mul, Some(i64::from(ins.c as i32)), break 'apart),
+            Code::ModIntIC => makes!(Some(remainder(made, ins.c)), break 'apart),
+            Code::LessIntIC => when_made!(<),
+            Code::LessEqualIntIC => when_made!(<=),
+            Code::MoreIntIC => when_made!(>),
+            Code::MoreEqualIntIC => when_made!(>=),
+            Code::EqualIntIC => when_made!(==),
+            Code::NotEqualIntIC => when_made!(!=),
+            Code::EqualIntI => when_int!(==, Some(i64::from(ins.b as i32))),
+            Code::LoopBack => {
+              let Var::Int(n) = &mut *slot!(ins.a) else {
+                break 'slow;
+              };
+              if *n > 0 {
+                *n -= 1;
+                jump!()
+              }
               next!()
             }
-            jump!()
-          }
-          Code::JumpTrue | Code::JumpFalse => {
-            let Var::Bool(b) = &*place!(ins.a) else {
-              break 'slow;
-            };
-            if *b == (ins.code == Code::JumpTrue) {
-              jump!()
-            }
-            next!()
-          }
-          Code::Assign => {
-            let (to, from) = (place!(ins.a), place!(ins.b));
-            if !(*to).is_plain() || !copy_plain(to, from) {
-              copy_into(to, from);
-            }
-            next!()
-          }
-          Code::Move => {
-            let (to, from) = (place!(ins.a), place!(ins.b));
-            if !(*to).is_plain() || !copy_plain(to, from) {
-              move_into(to, from);
-            }
-            next!()
-          }
-          Code::Lend => {
-            std::ptr::copy_nonoverlapping(place!(ins.b), slot!(ins.a), 1);
-            next!()
-          }
-          Code::Drop => {
-            let slot = slot!(ins.a);
-            if !(*slot).is_plain() {
-              release(slot);
-            }
-            next!()
-          }
-          Code::Arith => {
-            let (x, y) = (&*place!(ins.b), &*place!(ins.c));
-            let op = BIN_OPS[ins.x as usize & 3];
-            let to = slot!(ins.a);
-            match (x, y) {
-              (Var::Int(x), Var::Int(y)) => {
-                let Some(z) = op.int(*x, *y) else {
-                  break 'slow;
-                };
-                std::ptr::write(to, Var::Int(z));
-              }
-              (Var::Float(x), Var::Float(y)) => {
-                let z = op.f64(*x, *y);
-                std::ptr::write(to, Var::Float(z));
-              }
-              _ if vectors_into(op, x, y, to) => {}
-              _ => break 'slow,
-            }
-            next!()
-          }
-          Code::AddFloat4 => {
-            let (Var::Float4(x), Var::Float4(y)) = (&*slot!(ins.b), &*place!(ins.c)) else {
-              break 'slow;
-            };
-            let z = [x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]];
-            std::ptr::write(slot!(ins.a), Var::Float4(Float4(z)));
-            next!()
-          }
-          Code::Compare => {
-            let holds = match (&*place!(ins.b), &*place!(ins.c)) {
-              (Var::Int(x), Var::Int(y)) => CMPS[ins.x as usize & 3].holds(x.cmp(y)),
-              _ => break 'slow,
-            };
-            std::ptr::write(slot!(ins.a), Var::Bool(holds));
-            next!()
-          }
-          Code::JumpCompare => {
-            let holds = match (&*place!(ins.a), &*place!(ins.b)) {
-              (Var::Int(x), Var::Int(y)) => CMPS[ins.x as usize & 3].holds(x.cmp(y)),
-              _ => break 'slow,
-            };
-            if holds {
-              jump!()
-            }
-            next!()
-          }
-          Code::JumpEqual => {
-            let equal = match (&*place!(ins.a), &*place!(ins.b)) {
-              (Var::Int(x), Var::Int(y)) => x == y,
-              (Var::Bool(x), Var::Bool(y)) => x == y,
-              _ if METERED && vm.sized => break 'slow,
-              (x, y) => {
-                let equal = values::values_equal(x, y);
-                if ins.x & BORROWED != 0 {
-                  std::ptr::write(slot!(ins.a), Var::None);
-                }
-                equal
-              }
-            };
-            if equal == (ins.x & 1 != 0) {
-              jump!()
-            }
-            next!()
-          }
-          Code::Take => {
-            let to = slot!(ins.a);
-            let (from, key) = (place!(ins.b), place!(ins.c));
-            let (Var::Seq(items), Var::Int(i)) = (&*from, &*key) else {
-              if take_key_into(to, from, key) {
+            Code::AddFloat => float!(+, as_float!(ins.c)),
+            Code::AddFloatK => float!(+, Some(constant!(ins.c))),
+            Code::SubFloat => float!(-, as_float!(ins.c)),
+            Code::MulFloat => float!(*, as_float!(ins.c)),
+            Code::MulFloatK => float!(*, Some(constant!(ins.c))),
+            Code::DivFloat => float!(/, as_float!(ins.c)),
+            Code::LessInt => when_int!(<, as_int!(ins.b)),
+            Code::LessEqualInt => when_int!(<=, as_int!(ins.b)),
+            Code::MoreInt => when_int!(>, as_int!(ins.b)),
+            Code::MoreEqualInt => when_int!(>=, as_int!(ins.b)),
+            Code::LessFloat => when_float!(<, as_float!(ins.b)),
+            Code::LessEqualFloat => when_float!(<=, as_float!(ins.b)),
+            Code::MoreFloat => when_float!(>, as_float!(ins.b)),
+            Code::MoreEqualFloat => when_float!(>=, as_float!(ins.b)),
+            Code::LessFloatK => when_float!(<, Some(constant!(ins.b))),
+            Code::LessEqualFloatK => when_float!(<=, Some(constant!(ins.b))),
+            Code::MoreFloatK => when_float!(>, Some(constant!(ins.b))),
+            Code::MoreEqualFloatK => when_float!(>=, Some(constant!(ins.b))),
+            Code::Jump => jump!(),
+            Code::LoopTest => {
+              let Var::Int(n) = &mut *slot!(ins.a) else {
+                break 'slow;
+              };
+              if *n > 0 {
+                *n -= 1;
                 next!()
               }
-              break 'slow;
-            };
-            // A negative index is past the end of any sequence.
-            if *i as u64 >= items.len() as u64 {
-              break 'slow;
+              jump!()
             }
-            let item = items.as_ptr().add(*i as usize);
-            if (*item).is_plain() && (*to).is_plain() {
-              std::ptr::copy_nonoverlapping(item, to, 1);
-            } else {
-              copy_into(to, item);
-            }
-            next!()
-          }
-          Code::TakeLent | Code::TakeSlotLent => {
-            let entry = match (&*place!(ins.b), ins.code) {
-              (Var::Table(entries), Code::TakeSlotLent) => entries.slot(ins.c as usize),
-              (Var::Table(entries), _) => match &*place!(ins.c) {
-                Var::String(key) => Some(entries.get(key).unwrap_or(&NOTHING_THERE)),
-                _ => None,
-              },
-              (Var::Seq(items), Code::TakeLent) => match &*place!(ins.c) {
-                Var::Int(i) => usize::try_from(*i).ok().and_then(|i| items.get(i)),
-                _ => None,
-              },
-              _ => None,
-            };
-            let Some(entry) = entry else {
-              break 'slow;
-            };
-            take_lent(slot!(ins.a), entry, place!(ins.b), ins.x);
-            next!()
-          }
-          Code::Push => {
-            let from = place!(ins.b);
-            // A plain value onto a sequence nothing shares, with room.
-            if (*from).is_plain()
-              && !METERED
-              && let Var::Seq(items) = &mut *place!(ins.a)
-              && let Some(items) = std::sync::Arc::get_mut(items)
-              && items.len() < items.capacity()
-            {
-              // There is room: `Vec::push` would bring its way to grow into
-              // the loop, and registers with it.
-              let len = items.len();
-              std::ptr::write(items.as_mut_ptr().add(len), std::ptr::read(from));
-              items.set_len(len + 1);
+            Code::JumpTrue | Code::JumpFalse => {
+              let Var::Bool(b) = &*place!(ins.a) else {
+                break 'slow;
+              };
+              if *b == (ins.code == Code::JumpTrue) {
+                jump!()
+              }
               next!()
             }
-            if METERED || !push_into(place!(ins.a), from, ins.x != 0) {
-              break 'slow;
+            Code::Inc => inc!(next!()),
+            Code::LoopBackInt => loop_back!(),
+            Code::Copy => {
+              let (to, from) = (slot!(ins.a), place!(ins.b));
+              if !copy_plain(to, from) {
+                copy_into(to, from);
+              }
+              next!()
             }
-            next!()
-          }
-          Code::SetKey => {
-            let (table, from, key) = (place!(ins.a), place!(ins.b), place!(ins.c));
-            if METERED || !set_key_into(table, from, ins.x != 0, key) {
-              break 'slow;
+            Code::Assign => {
+              let (to, from) = (place!(ins.a), place!(ins.b));
+              if !(*to).is_plain() || !copy_plain(to, from) {
+                copy_into(to, from);
+              }
+              next!()
             }
-            next!()
-          }
-          Code::Nop => next!(),
-          Code::End | Code::Stop => {
-            let from = place!(ins.b);
-            vm.output = if ins.x != 0 {
-              std::mem::replace(&mut *from, Var::None)
-            } else {
-              copy(&*from)
-            };
-            leave!(Exit::Done(ins.c as usize))
-          }
-          Code::Make if !(METERED && vm.sized) => {
-            make(vm, ins, base);
-            next!()
-          }
-          Code::Assert => {
-            let (value, wanted) = (place!(ins.a), place!(ins.b));
-            let equal = match (&*value, &*wanted) {
-              (Var::Int(x), Var::Int(y)) => x == y,
-              _ if METERED && vm.sized => break 'slow,
-              (x, y) => values::values_equal(x, y),
-            };
-            if equal != (ins.x & 1 != 0) {
-              break 'slow;
+            Code::Move => {
+              let (to, from) = (place!(ins.a), place!(ins.b));
+              if !(*to).is_plain() || !copy_plain(to, from) {
+                move_into(to, from);
+              }
+              next!()
             }
-            if ins.x & BORROWED != 0 {
-              std::ptr::write(slot!(ins.a), Var::None);
+            Code::Lend => {
+              std::ptr::copy_nonoverlapping(place!(ins.b), slot!(ins.a), 1);
+              next!()
             }
-            next!()
-          }
-          Code::Expect => {
-            let (to, from) = (slot!(ins.a), slot!(ins.b));
-            if from.cast::<u8>().read() != ins.x & !ENDS || !(*to).is_plain() {
-              break 'slow;
+            Code::Drop => {
+              let slot = slot!(ins.a);
+              if !(*slot).is_plain() {
+                release(slot);
+              }
+              next!()
             }
-            copy_plain(to, from);
-            next!()
-          }
-          Code::Equal if !(METERED && vm.sized) => {
-            let to = slot!(ins.a);
-            let equal = match (&*place!(ins.b), &*place!(ins.c)) {
-              _ if !(*to).is_plain() => break 'slow,
-              (Var::Int(x), Var::Int(y)) => x == y,
-              (Var::Bool(x), Var::Bool(y)) => x == y,
-              _ => break 'slow,
-            };
-            std::ptr::write(to, Var::Bool(equal != (ins.x != 0)));
-            next!()
-          }
-          Code::ToFloat | Code::ToInt => {
-            let to = slot!(ins.a);
-            let number = match (&*slot!(ins.b), ins.code) {
-              _ if !(*to).is_plain() => break 'slow,
-              (Var::Int(n), Code::ToFloat) => Var::Float(*n as f64),
-              // Well inside what an Int holds.
-              (Var::Float(n), Code::ToInt) if n.abs() < 9e15 => Var::Int(*n as i64),
-              _ if METERED => break 'slow,
-              // A text, most often: the shard's.
-              _ => {
+            Code::Arith => {
+              let (x, y) = (&*place!(ins.b), &*place!(ins.c));
+              let op = BIN_OPS[ins.x as usize & 3];
+              let to = slot!(ins.a);
+              match (x, y) {
+                (Var::Int(x), Var::Int(y)) => {
+                  let Some(z) = op.int(*x, *y) else {
+                    break 'slow;
+                  };
+                  std::ptr::write(to, Var::Int(z));
+                }
+                (Var::Float(x), Var::Float(y)) => {
+                  let z = op.f64(*x, *y);
+                  std::ptr::write(to, Var::Float(z));
+                }
+                _ if vectors_into(op, x, y, to) => {}
+                _ => break 'slow,
+              }
+              next!()
+            }
+            Code::AddFloat4 => {
+              let (Var::Float4(x), Var::Float4(y)) = (&*slot!(ins.b), &*place!(ins.c)) else {
+                break 'slow;
+              };
+              let z = [x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]];
+              std::ptr::write(slot!(ins.a), Var::Float4(Float4(z)));
+              next!()
+            }
+            Code::Compare => {
+              let holds = match (&*place!(ins.b), &*place!(ins.c)) {
+                (Var::Int(x), Var::Int(y)) => CMPS[ins.x as usize & 3].holds(x.cmp(y)),
+                _ => break 'slow,
+              };
+              std::ptr::write(slot!(ins.a), Var::Bool(holds));
+              next!()
+            }
+            Code::JumpCompare => {
+              let holds = match (&*place!(ins.a), &*place!(ins.b)) {
+                (Var::Int(x), Var::Int(y)) => CMPS[ins.x as usize & 3].holds(x.cmp(y)),
+                _ => break 'slow,
+              };
+              if holds {
+                jump!()
+              }
+              next!()
+            }
+            Code::JumpEqual => {
+              let equal = match (&*place!(ins.a), &*place!(ins.b)) {
+                (Var::Int(x), Var::Int(y)) => x == y,
+                (Var::None, Var::None) => true,
+                (Var::Bool(x), Var::Bool(y)) => x == y,
+                _ if METERED && vm.sized => break 'slow,
+                (x, y) => {
+                  let equal = equal(x, y);
+                  if ins.x & BORROWED != 0 {
+                    std::ptr::write(slot!(ins.a), Var::None);
+                  }
+                  equal
+                }
+              };
+              if equal == (ins.x & 1 != 0) {
+                jump!()
+              }
+              next!()
+            }
+            Code::Take => {
+              let to = slot!(ins.a);
+              let (from, key) = (place!(ins.b), place!(ins.c));
+              let (Var::Seq(items), Var::Int(i)) = (&*from, &*key) else {
+                if take_key_into(to, from, key) {
+                  next!()
+                }
+                break 'slow;
+              };
+              // A negative index is past the end of any sequence.
+              if *i as u64 >= items.len() as u64 {
+                break 'slow;
+              }
+              let item = items.as_ptr().add(*i as usize);
+              if !(*to).is_plain() || !copy_plain(to, item) {
+                copy_into(to, item);
+              }
+              next!()
+            }
+            Code::TakeLent | Code::TakeSlotLent => {
+              // An entry of a record for the next instruction alone.
+              if ins.code == Code::TakeSlotLent
+                && ins.x & LENDS != 0
+                && let Var::Table(entries) = &*place!(ins.b)
+                && let Some(entry) = entries.struct_slot(ins.c as usize)
+              {
+                let entry = std::ptr::read(entry);
+                if ins.x & BORROWED != 0 {
+                  std::ptr::write(place!(ins.b), Var::None);
+                }
+                std::ptr::write(slot!(ins.a), entry);
+                next!()
+              }
+              if !take_lent_into(vm, ins, base) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::Push => {
+              let from = place!(ins.b);
+              // A plain value onto a sequence nothing shares, with room.
+              if (*from).is_plain()
+                && !METERED
+                && let Var::Seq(items) = &mut *place!(ins.a)
+                && let Some(items) = std::sync::Arc::get_mut(items)
+                && items.len() < items.capacity()
+              {
+                // There is room: `Vec::push` would bring its way to grow into
+                // the loop, and registers with it.
+                let len = items.len();
+                copy_plain(items.as_mut_ptr().add(len), from);
+                items.set_len(len + 1);
+                next!()
+              }
+              if METERED || !push_into(place!(ins.a), from, ins.x != 0) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::CallOut => {
+              (vm.pc, vm.base, vm.rest) = (pc, base, rest);
+              let step = call_out(vm, ins, pc, base, rest);
+              if step.pc.is_null() {
+                return vm.stopped.map_or(Exit::Failed, Exit::Done);
+              }
+              (pc, base, sp) = (step.pc, vm.base, vm.sp);
+              if METERED {
+                rest = step.rest;
+                spend!(0);
+              }
+              continue 'run;
+            }
+            Code::Element if !METERED => {
+              if !element_into(slot!(ins.a), place!(ins.b), place!(ins.c), ins.x != 0) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::Append if !(METERED && vm.sized) => {
+              if !append_into(place!(ins.a), place!(ins.b)) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::SetKey => {
+              let (table, from, key) = (place!(ins.a), place!(ins.b), place!(ins.c));
+              if METERED || !set_key_into(table, from, ins.x != 0, key) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::Nop => next!(),
+            Code::End | Code::Stop => {
+              end_with(vm, place!(ins.b), ins.x != 0);
+              leave!(Exit::Done(ins.c as usize))
+            }
+            Code::Make if !(METERED && vm.sized) => {
+              make(vm, ins, base);
+              next!()
+            }
+            Code::Assert => {
+              let (value, wanted) = (place!(ins.a), place!(ins.b));
+              let equal = match (&*value, &*wanted) {
+                (Var::Int(x), Var::Int(y)) => x == y,
+                _ if METERED && vm.sized => break 'slow,
+                (x, y) => equal(x, y),
+              };
+              if equal != (ins.x & 1 != 0) {
+                break 'slow;
+              }
+              if ins.x & BORROWED != 0 {
+                std::ptr::write(slot!(ins.a), Var::None);
+              }
+              next!()
+            }
+            Code::Expect => {
+              let (to, from) = (slot!(ins.a), slot!(ins.b));
+              if from.cast::<u8>().read() != ins.x & !ENDS || !(*to).is_plain() {
+                break 'slow;
+              }
+              copy_plain(to, from);
+              next!()
+            }
+            Code::Equal if !(METERED && vm.sized) => {
+              let to = slot!(ins.a);
+              let equal = match (&*place!(ins.b), &*place!(ins.c)) {
+                (Var::Int(x), Var::Int(y)) => x == y,
+                (Var::Bool(x), Var::Bool(y)) => x == y,
+                (x, y) => equal(x, y),
+              };
+              if !(*to).is_plain() {
+                release(to);
+              }
+              std::ptr::write(to, Var::Bool(equal != (ins.x != 0)));
+              next!()
+            }
+            Code::ToFloat | Code::ToInt => {
+              let (to, from) = (slot!(ins.a), slot!(ins.b));
+              let number = match (&*from, ins.code) {
+                (Var::Int(n), Code::ToFloat) => Var::Float(*n as f64),
+                // Well inside what an Int holds.
+                (Var::Float(n), Code::ToInt) if n.abs() < 9e15 => Var::Int(*n as i64),
+                _ if METERED => break 'slow,
+                // A text, most often.
+                _ => {
+                  if !parsed_into(to, from, ins) {
+                    (vm.pc, vm.base) = (pc, base);
+                    if !leaf_into(vm, ins, base) {
+                      return Exit::Failed;
+                    }
+                  }
+                  next!()
+                }
+              };
+              if !(*to).is_plain() {
+                break 'slow;
+              }
+              std::ptr::write(to, number);
+              next!()
+            }
+            Code::ToText if !(METERED && vm.sized) => {
+              if !text_of_number_into(slot!(ins.a), place!(ins.b)) {
+                if METERED {
+                  break 'slow;
+                }
                 (vm.pc, vm.base) = (pc, base);
                 if !leaf_into(vm, ins, base) {
                   return Exit::Failed;
                 }
-                next!()
               }
-            };
-            std::ptr::write(to, number);
-            next!()
-          }
-          Code::ArithRest => {
-            let (x, y) = (place!(ins.b), place!(ins.c));
-            if !arith_rest_into(BIN_OPS[ins.x as usize], x, y, slot!(ins.a)) {
-              break 'slow;
+              next!()
             }
-            next!()
-          }
-          Code::Text if !(METERED && vm.sized) => {
-            match text(vm, ins, base) {
-              Ok(value) => assign(&mut *slot!(ins.a), value),
-              Err(err) => {
-                vm.error = Some(err);
+            Code::Count if !METERED => {
+              if !count_into(slot!(ins.a), place!(ins.b), ins) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::ArithRest => {
+              let (x, y) = (place!(ins.b), place!(ins.c));
+              if !arith_rest_into(BIN_OPS[ins.x as usize], x, y, slot!(ins.a)) {
+                break 'slow;
+              }
+              next!()
+            }
+            Code::Text if !(METERED && vm.sized) => {
+              if !text_into(vm, ins, base) {
                 leave!(Exit::Failed);
               }
+              next!()
             }
-            next!()
-          }
-          Code::Leaf if !METERED => {
-            (vm.pc, vm.base) = (pc, base);
-            if !leaf_into(vm, ins, base) {
-              return Exit::Failed;
+            Code::Leaf if !METERED => {
+              (vm.pc, vm.base) = (pc, base);
+              if !leaf_into(vm, ins, base) {
+                return Exit::Failed;
+              }
+              next!()
             }
-            next!()
-          }
-          Code::Generic if !METERED => {
-            (vm.pc, vm.base) = (pc, base);
-            if !general_into(vm, ins, base) {
-              return Exit::Failed;
+            Code::Generic if !METERED => {
+              (vm.pc, vm.base) = (pc, base);
+              if !general_into(vm, ins, base) {
+                return Exit::Failed;
+              }
+              next!()
             }
-            next!()
+            Code::Equal
+            | Code::Text
+            | Code::Leaf
+            | Code::Generic
+            | Code::Element
+            | Code::Append
+            | Code::ToText
+            | Code::Count
+            | Code::Make
+            | Code::Site
+            | Code::Body => {
+              break 'slow;
+            }
           }
-          Code::Equal
-          | Code::Text
-          | Code::Leaf
-          | Code::Generic
-          | Code::Make
-          | Code::CallOut
-          | Code::Site
-          | Code::Body => {
-            break 'slow;
+        }
+        // An Int was made: what comes next is told apart here (`then`).
+        loop {
+          let next = ins.x & 15;
+          pc = pc.add(1);
+          ins = &*pc;
+          match next {
+            then::ADD_INT_C => chained!(checked_add, as_int!(ins.c), continue),
+            then::ADD_INT_I_C => chained!(checked_add, Some(i64::from(ins.c as i32)), continue),
+            then::SUB_INT_C => chained!(checked_sub, as_int!(ins.c), continue),
+            then::MUL_INT_C => chained!(checked_mul, as_int!(ins.c), continue),
+            then::MUL_INT_I_C => chained!(checked_mul, Some(i64::from(ins.c as i32)), continue),
+            then::MOD_INT_I_C => makes!(Some(remainder(made, ins.c)), continue),
+            then::LESS_INT_I_C => when_made!(<),
+            then::LESS_EQUAL_INT_I_C => when_made!(<=),
+            then::MORE_INT_I_C => when_made!(>),
+            then::MORE_EQUAL_INT_I_C => when_made!(>=),
+            then::EQUAL_INT_I_C => when_made!(==),
+            then::NOT_EQUAL_INT_I_C => when_made!(!=),
+            then::LOOP_BACK_INT => loop_back!(),
+            then::RETURN => returns!(slot!(ins.b)),
+            then::INC_LOOP => inc!(then_loop_back!()),
+            _ => continue 'run,
           }
-          _ => unreachable!("told apart above"),
         }
       }
-      let step = slow(vm, ins, pc, base, rest);
-      if step.pc.is_null() {
-        // `slow` left `vm` where it stopped.
-        return match vm.stopped {
-          Some(at) => Exit::Done(at),
-          None => Exit::Failed,
-        };
+      (vm.pc, vm.base, vm.rest) = (pc, base, rest);
+      if let Some(exit) = in_full::<METERED, CAREFUL>(vm) {
+        return exit;
       }
-      (pc, base, sp) = (step.pc, vm.base, vm.sp);
+      (pc, base, sp) = (vm.pc, vm.base, vm.sp);
+      // Nothing reads it before the next is made (`in_full`); said, so that
+      // it takes no register across the call.
+      made = 0;
       if METERED {
-        rest = step.rest;
-        spend!(0);
+        rest = vm.rest;
       }
     }
+  }
+}
+
+/// Does the instruction at `Vm::pc` in full, and those after it that want
+/// the last Int from the loop's register: what was made in full is none. The
+/// loop goes on from there, unless this says why not.
+#[cold]
+#[inline(never)]
+unsafe fn in_full<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> Option<Exit> {
+  // SAFETY: Running: the state is the loop's, and `slow` leaves the next.
+  unsafe {
+    loop {
+      let step = slow(vm, &*vm.pc, vm.pc, vm.base, vm.rest);
+      if step.pc.is_null() {
+        // `slow` left `vm` where it stopped.
+        return Some(vm.stopped.map_or(Exit::Failed, Exit::Done));
+      }
+      vm.pc = step.pc;
+      if METERED {
+        vm.rest = step.rest;
+        if !CAREFUL && vm.rest < 0 {
+          return Some(Exit::Fuel);
+        }
+      }
+      // None that wants it: the loop goes on.
+      code::chain((*vm.pc).code)?;
+      if CAREFUL && !affordable(vm) {
+        return Some(Exit::Failed);
+      }
+    }
+  }
+}
+
+/// Of a number above zero; the narrow division is the fast one.
+#[inline(always)]
+fn remainder(x: i64, by: u32) -> i64 {
+  match u32::try_from(x) {
+    Ok(x) => i64::from(x % by.max(1)),
+    Err(_) => x % i64::from(by.max(1)),
   }
 }
 
@@ -1111,6 +1361,33 @@ unsafe fn take_lent(to: *mut Var, entry: *const Var, from: *mut Var, x: u8) {
   }
 }
 
+/// `Code::TakeLent` and `Code::TakeSlotLent`; `false` when there is no such
+/// entry, or it is a number of a vector.
+#[inline(never)]
+unsafe fn take_lent_into(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> bool {
+  // SAFETY: Places; the entry is inside what `b` holds or lends.
+  unsafe {
+    let from = vm.place(base, ins.b);
+    let entry = match (&*from, ins.code) {
+      (Var::Table(entries), Code::TakeSlotLent) => entries.slot(ins.c as usize),
+      (Var::Table(entries), _) => match &*vm.place(base, ins.c) {
+        Var::String(key) => Some(entries.get(key).unwrap_or(&NOTHING_THERE)),
+        _ => None,
+      },
+      (Var::Seq(items), Code::TakeLent) => match &*vm.place(base, ins.c) {
+        Var::Int(i) => usize::try_from(*i).ok().and_then(|i| items.get(i)),
+        _ => None,
+      },
+      _ => None,
+    };
+    let Some(entry) = entry else {
+      return false;
+    };
+    take_lent(base.byte_add(ins.a as usize), entry, from, ins.x);
+  }
+  true
+}
+
 /// `*to = *from`, taken, releasing what `to` held.
 #[inline(never)]
 unsafe fn move_into(to: *mut Var, from: *mut Var) {
@@ -1150,7 +1427,11 @@ unsafe fn set_slot_into(to: *mut Var, from: *mut Var, takes: bool, slot: usize) 
     let Some(entry) = table.slot_mut(slot) else {
       return false;
     };
-    if !entry.is_plain() || !copy_plain(entry, from) {
+    if takes && matches!((&*entry, &*from), (Var::String(_), Var::String(_))) {
+      // The text it was is left where the new one came from, which nothing
+      // reads before it is set: the next text goes into its storage.
+      std::ptr::swap(entry, from);
+    } else if !entry.is_plain() || !copy_plain(entry, from) {
       assign(entry, read(from, takes));
     }
     true
@@ -1193,6 +1474,57 @@ unsafe fn push_into(to: *mut Var, from: *mut Var, takes: bool) -> bool {
     seq_mut(items).push(read(from, takes));
     true
   }
+}
+
+/// `Code::Element`; `false` for what `general` has to look at.
+#[inline(never)]
+unsafe fn element_into(to: *mut Var, from: *const Var, at: *const Var, key: bool) -> bool {
+  // SAFETY: Places, Sole; the element is copied before `to`, which may hold
+  // the collection, is written.
+  unsafe {
+    let Var::Int(at) = *at else {
+      return false;
+    };
+    let index = at as usize;
+    let element = match &*from {
+      Var::Seq(_) if key => {
+        assign(&mut *to, Var::Int(at));
+        return true;
+      }
+      Var::Seq(items) => items.get(index),
+      Var::Table(table) if key => {
+        let Some(key) = table.key_at(index) else {
+          return false;
+        };
+        assign(&mut *to, Var::from_string(key.clone()));
+        return true;
+      }
+      Var::Table(table) => table.slot(index),
+      _ => None,
+    };
+    let Some(element) = element else {
+      return false;
+    };
+    if !(*to).is_plain() || !copy_plain(to, element) {
+      copy_into(to, element);
+    }
+  }
+  true
+}
+
+/// `Code::Append`; `false` when one of the two is no text.
+#[inline(never)]
+unsafe fn append_into(to: *mut Var, from: *const Var) -> bool {
+  // SAFETY: Places, Sole; both may be one slot, and are read before it is
+  // written.
+  unsafe {
+    let (Var::String(text), Var::String(more)) = (&*to, &*from) else {
+      return false;
+    };
+    let longer = Var::from_string(crate::var::concat_text(text, more));
+    assign(&mut *to, longer);
+  }
+  true
 }
 
 /// Arithmetic on two vectors of one size, as `math::arith` does it; `false`
@@ -1307,6 +1639,12 @@ unsafe fn activate_leaf(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> Result<()> {
     };
     let from = vm.place(base, ins.b);
     let to = base.byte_add(ins.a as usize);
+    if ins.x & BORROWED != 0 {
+      // A loan becomes a copy, which the leaf may do with as it likes.
+      let mut own = copy(&*from);
+      end_loan(from, ins);
+      return leaf.activate(&mut lent, &raw mut own, true, to);
+    }
     // The temporary is read once.
     let owned = ins.b == vm.temp();
     if !leaf.binds() || owned {
@@ -1347,6 +1685,120 @@ fn pay_for<'a>(
   (0..count).filter_map(entry).try_for_each(|v| meter.nest(v))
 }
 
+/// `Code::Text`; `false` with `Vm::error` set.
+#[inline(always)]
+unsafe fn text_into(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> bool {
+  // SAFETY: Places.
+  let result = unsafe { text(vm, ins, base) };
+  result.map_err(|err| vm.error = Some(err)).is_ok()
+}
+
+/// `*to` = the text of the number at `from`; `false` for anything else.
+#[inline(never)]
+unsafe fn text_of_number_into(to: *mut Var, from: *const Var) -> bool {
+  // SAFETY: Places; the number is read before `to`, which may be its slot, is
+  // written.
+  unsafe {
+    let Var::Int(n) = *from else {
+      return false;
+    };
+    let digits = crate::var::Decimal::new(n);
+    assign_text(&mut *to, digits.as_str());
+  }
+  true
+}
+
+/// `*to` = the number the text at `from` says, a Float or an Int; `false` for
+/// anything else, and for a text that says none.
+#[inline(never)]
+unsafe fn parsed_into(to: *mut Var, from: *mut Var, ins: &Ins) -> bool {
+  // SAFETY: as `text_of_number_into`.
+  unsafe {
+    let Var::String(text) = &*from else {
+      return false;
+    };
+    let number = if ins.code == Code::ToFloat {
+      values::float_of(text).map(Var::Float)
+    } else {
+      values::decimal(text).map(Var::Int)
+    };
+    let Some(number) = number else {
+      return false;
+    };
+    end_loan(from, ins);
+    assign(&mut *to, number);
+  }
+  true
+}
+
+/// `Code::Count` without a meter; `false` for what `inline::count` has to
+/// look at.
+#[inline(never)]
+unsafe fn count_into(to: *mut Var, from: *mut Var, ins: &Ins) -> bool {
+  // SAFETY: as `text_of_number_into`.
+  unsafe {
+    let count = match &*from {
+      Var::Seq(items) => items.len() as i64,
+      Var::Table(table) => table.len() as i64,
+      Var::String(text) => values::characters(text),
+      _ => return false,
+    };
+    end_loan(from, ins);
+    assign(&mut *to, Var::Int(count));
+  }
+  true
+}
+
+/// Forgets what the temporary was lent for `ins`, if it was.
+#[inline(always)]
+unsafe fn end_loan(temp: *mut Var, ins: &Ins) {
+  if ins.x & BORROWED != 0 {
+    // SAFETY: Loans: something else owns the value.
+    unsafe { std::ptr::write(temp, Var::None) };
+  }
+}
+
+/// `values_equal`, for what is not a number. Texts, the commonest, are told
+/// apart here: most are short, and a call to compare them costs more.
+#[inline(never)]
+unsafe fn equal(x: *const Var, y: *const Var) -> bool {
+  // SAFETY: Places, only read.
+  match unsafe { (&*x, &*y) } {
+    (Var::String(x), Var::String(y)) => {
+      let (x, y) = (x.as_bytes(), y.as_bytes());
+      x.len() == y.len() && (std::ptr::eq(x, y) || same_bytes(x, y))
+    }
+    (Var::None, y) => matches!(y, Var::None),
+    (x, Var::None) => matches!(x, Var::None),
+    (x, y) => values::values_equal(x, y),
+  }
+}
+
+/// Of two texts as long as each other.
+#[inline(always)]
+fn same_bytes(x: &[u8], y: &[u8]) -> bool {
+  /// The first and the last `N` bytes, which overlap in the middle.
+  macro_rules! ends {
+    ($word:ty, $n:literal) => {{
+      let word = |at: Option<&[u8; $n]>| at.map(|at| <$word>::from_ne_bytes(*at));
+      word(x.first_chunk()) == word(y.first_chunk()) && word(x.last_chunk()) == word(y.last_chunk())
+    }};
+  }
+  match x.len() {
+    8..=16 => ends!(u64, 8),
+    4..=7 => ends!(u32, 4),
+    2..=3 => ends!(u16, 2),
+    _ => x == y,
+  }
+}
+
+/// The run's output: `from`, or, unless it is taken, a copy of it.
+#[inline(never)]
+unsafe fn end_with(vm: &mut Vm<'_>, from: *mut Var, takes: bool) {
+  // SAFETY: a Place.
+  vm.output = unsafe { read(from, takes) };
+}
+
 /// The operands of a constructor, and what it makes.
 unsafe fn operands<'a>(vm: &Vm<'a>, ins: &Ins) -> (&'a [Ref], u32) {
   // SAFETY: the running program's, alive for the run.
@@ -1355,17 +1807,18 @@ unsafe fn operands<'a>(vm: &Vm<'a>, ins: &Ins) -> (&'a [Ref], u32) {
   (&lists[at + 2..][..lists[at] as usize], lists[at + 1])
 }
 
-/// `Code::Text`.
+/// `Code::Text`: the text goes to `a`, once it is made.
 #[inline(never)]
-unsafe fn text(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> Result<Var> {
-  // SAFETY: Places, only read.
+unsafe fn text(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> Result<()> {
+  // SAFETY: Places: read until the text is there, then one is written.
   unsafe {
     let (operands, _) = operands(vm, ins);
     let items = operands.iter().map(|from| &*vm.place(base, *from));
+    let done = |text: &str| assign_text(&mut *base.byte_add(ins.a as usize), text);
     if ins.x != 0 {
-      crate::shards::text::join(items, "")
+      crate::shards::text::join(items, "", done)
     } else {
-      data::format(items)
+      data::format(items, done)
     }
   }
 }
@@ -1443,7 +1896,9 @@ unsafe fn make(vm: &Vm<'_>, ins: &Ins, base: *mut Var) {
         let mut slots = Arc::<[Var]>::new_uninit_slice(operands.len());
         let uninit = Arc::get_mut(&mut slots).expect("just allocated");
         for (slot, operand) in uninit.iter_mut().zip(operands.iter().enumerate()) {
-          slot.write(read(operand));
+          if *operand.1 == NOTHING || !copy_plain(slot.as_mut_ptr(), vm.place(base, *operand.1)) {
+            slot.write(read(operand));
+          }
         }
         // One slot per operand, each written.
         Var::from_table(Table::with_slots(shape, slots.assume_init()))
@@ -1471,7 +1926,7 @@ unsafe fn affordable(vm: &mut Vm<'_>) -> bool {
 #[cfg(any(debug_assertions, feature = "output-checks"))]
 unsafe fn check(vm: &Vm<'_>, ins: &Ins) -> Result<()> {
   let writes = matches!(
-    ins.code,
+    code::plain(ins.code),
     Code::AddInt
       | Code::AddIntI
       | Code::SubInt
@@ -1490,6 +1945,9 @@ unsafe fn check(vm: &Vm<'_>, ins: &Ins) -> Result<()> {
       | Code::ToInt
       | Code::ToFloat
       | Code::Expect
+      | Code::ToText
+      | Code::Count
+      | Code::Element
       | Code::Text
       | Code::Leaf
       | Code::Compare
@@ -1527,7 +1985,7 @@ impl Vm<'_> {
   unsafe fn right(&self, ins: &Ins, base: *mut Var) -> Var {
     // SAFETY: Running and Places, only read.
     unsafe {
-      match ins.code {
+      match code::plain(ins.code) {
         Code::AddIntI => {
           let n = i64::from(ins.c as i32);
           match &self.instruction().op {
@@ -1602,8 +2060,9 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         }
       };
     }
+    let code = code::plain(ins.code);
     let to = |r: Ref| base.cast::<u8>().add(r as usize).cast::<Var>();
-    match ins.code {
+    match code {
       Code::AddInt
       | Code::AddIntI
       | Code::SubInt
@@ -1652,7 +2111,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
       | Code::JumpCompare => {
         let lhs = &*vm.place(base, ins.a);
         let ordering = tri!(crate::shards::compare(lhs, vm.right(ins, base)));
-        let cmp = match ins.code {
+        let cmp = match code {
           Code::LessInt | Code::LessIntI | Code::LessFloat | Code::LessFloatK => Cmp::Less,
           Code::LessEqualInt
           | Code::LessEqualIntI
@@ -1670,13 +2129,9 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         }
       }
       Code::Equal | Code::EqualIntI | Code::NotEqualIntI | Code::JumpEqual => {
-        let lhs = if ins.code == Code::Equal {
-          ins.b
-        } else {
-          ins.a
-        };
+        let lhs = if code == Code::Equal { ins.b } else { ins.a };
         let number = Var::Int(i64::from(ins.b as i32));
-        let rhs = match ins.code {
+        let rhs = match code {
           Code::EqualIntI | Code::NotEqualIntI => &number,
           Code::JumpEqual => &*vm.place(base, ins.b),
           _ => &*vm.place(base, ins.c),
@@ -1691,7 +2146,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           .1;
         }
         let equal = values::values_equal(lhs, rhs);
-        let jumps = match ins.code {
+        let jumps = match code {
           Code::Equal => {
             assign(&mut *to(ins.a), Var::Bool(equal != (ins.x != 0)));
             false
@@ -1700,7 +2155,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           Code::NotEqualIntI => !equal,
           _ => equal == (ins.x & 1 != 0),
         };
-        if ins.code != Code::Equal && ins.x & BORROWED != 0 {
+        if code != Code::Equal && ins.x & BORROWED != 0 {
           std::ptr::write(to(ins.a), Var::None);
         }
         let step = if jumps { jump() } else { next };
@@ -1724,7 +2179,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
       Code::TakeLent | Code::TakeSlotLent => {
         // A number of a vector, or a failure.
         let from = vm.place(base, ins.b);
-        let taken = if ins.code == Code::TakeLent {
+        let taken = if code == Code::TakeLent {
           tri!(data::take_value(&*from, &*vm.place(base, ins.c)))
         } else {
           tri!(data::take_slot(&*from, ins.c as usize))
@@ -1742,7 +2197,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
       }
       Code::SetSlot | Code::SetKey => {
         let number = Var::Int(i64::from(ins.c));
-        let key = match ins.code {
+        let key = match code {
           Code::SetSlot => &number,
           _ => &*vm.place(base, ins.c),
         };
@@ -1785,9 +2240,22 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         seq_mut(items).push(value);
         return next;
       }
+      Code::Append => {
+        let (text, more) = (vm.place(base, ins.a), vm.place(base, ins.b));
+        let (Var::String(have), Var::String(add)) = (&*text, &*more) else {
+          tri!(Err(Error::Activation(
+            "AppendTo: the variable or the input is not a string".into()
+          )))
+        };
+        let bytes = have.len() + add.len();
+        let meter = vm.meter.expect("the loop runs the others");
+        let (_, rest) = count!(metered(vm, meter, || meter.allocate(bytes)));
+        append_into(text, more);
+        return Step { pc: next.pc, rest };
+      }
       Code::Text => {
         let meter = vm.meter.expect("the loop runs the others");
-        let (value, rest) = count!(metered(vm, meter, || {
+        let (_, rest) = count!(metered(vm, meter, || {
           let mut bytes = 0;
           for from in operands(vm, ins).0 {
             bytes += meter.traverse(&*vm.place(base, *from))?;
@@ -1795,7 +2263,6 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           meter.allocate(bytes)?;
           text(vm, ins, base)
         }));
-        assign(&mut *to(ins.a), value);
         return Step { pc: next.pc, rest };
       }
       Code::Make => {
@@ -1813,7 +2280,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         make(vm, ins, base);
         return Step { pc: next.pc, rest };
       }
-      Code::Leaf | Code::ToInt | Code::ToFloat | Code::Expect => {
+      Code::Leaf | Code::ToInt | Code::ToFloat | Code::ToText | Code::Expect => {
         let mut next = next;
         if let Some(meter) = vm.meter {
           let leaf = || activate_leaf(vm, ins, base);
@@ -1821,7 +2288,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         } else {
           tri!(activate_leaf(vm, ins, base));
         }
-        if ins.code == Code::Expect && ins.x & ENDS != 0 {
+        if code == Code::Expect && ins.x & ENDS != 0 {
           assign(&mut *to(ins.b), Var::None);
         }
         return next;
@@ -1847,9 +2314,16 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         }
         return next;
       }
-      Code::Generic => {
-        let meter = vm.meter.expect("the loop runs the others");
+      Code::Generic | Code::Count | Code::Element => {
+        let Some(meter) = vm.meter else {
+          // Something that has no count, or a value counted another way.
+          let value = tri!(general(vm, ins, base));
+          end_loan(vm.place(base, ins.b), ins);
+          assign(&mut *to(ins.a), value);
+          return next;
+        };
         let (value, rest) = count!(metered(vm, meter, || general(vm, ins, base)));
+        end_loan(vm.place(base, ins.b), ins);
         assign(&mut *to(ins.a), value);
         return Step { pc: next.pc, rest };
       }
@@ -1880,19 +2354,42 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         (room.sp_end, room.end) = (stack.sp_end(), stack.end());
         return Step { pc, rest };
       }
-      Code::CallOut => return call_out(vm, ins, pc, base, rest),
-      Code::Return | Code::ReturnAny => return give_back(vm, ins, base, rest),
+      Code::Return | Code::ReturnAny => {
+        let owed = give_back(vm, ins, base);
+        return Step {
+          pc: vm.pc,
+          rest: rest - owed,
+        };
+      }
       Code::Copy
+      | Code::CopySlot
       | Code::Assign
       | Code::Move
       | Code::Drop
       | Code::Lend
       | Code::Nop
       | Code::Jump
+      | Code::LoopBackInt
       | Code::End
       | Code::Stop
       | Code::Site
+      | Code::CallOut
       | Code::Body => unreachable!("never fails, or never runs"),
+      Code::AddIntICall
+      | Code::AddIntILoop
+      | Code::IncLoop
+      | Code::AddIntC
+      | Code::AddIntIC
+      | Code::SubIntC
+      | Code::MulIntC
+      | Code::MulIntIC
+      | Code::ModIntIC
+      | Code::LessIntIC
+      | Code::LessEqualIntIC
+      | Code::MoreIntIC
+      | Code::MoreEqualIntIC
+      | Code::EqualIntIC
+      | Code::NotEqualIntIC => unreachable!("done as what it stands for (`code::plain`)"),
     }
     next
   }
@@ -1973,6 +2470,7 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
     let image = engine.flat().image();
     let body = body.map(|i| &image.bodies[i]);
     let input = vm.place(base, ins.a);
+    // For the engine, which makes the call itself.
     let take = || {
       if ins.a == NOTHING {
         Var::None
@@ -1993,7 +2491,6 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
       vm.error = Some(err);
       return FAILED;
     }
-    let input = take();
     // A compose-time evaluation records how deep it went.
     let watched = vm.meter.is_some_and(|m| !m.at_run_time());
     if let Some(meter) = vm.meter {
@@ -2009,10 +2506,26 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
       reach: body.reach,
     };
     let arguments = &engine.call(at).args;
+    let lent = site(vm.program, pc).lent;
+    // Bits of a value the frame or the code keeps, or a value of the call's.
+    let give = |i: usize, from: *const Var| {
+      let value = match i < code::MASKED && lent >> i & 1 != 0 {
+        true => std::ptr::read(from),
+        false => copy(&*from),
+      };
+      std::ptr::write(slots.add(i), value);
+    };
     for (i, argument) in arguments.iter().enumerate() {
-      std::ptr::write(slots.add(i), copy(&*frames.operand(argument)));
+      give(i, frames.operand(argument));
     }
-    std::ptr::write(slots.add(arguments.len()), input);
+    if ins.a == vm.temp() {
+      let taken = std::mem::replace(&mut *input, Var::None);
+      std::ptr::write(slots.add(arguments.len()), taken);
+    } else if ins.a != NOTHING {
+      give(arguments.len(), input);
+    } else {
+      std::ptr::write(slots.add(arguments.len()), Var::None);
+    }
     std::ptr::write(vm.sp, Activation { pc, base });
     vm.sp = vm.sp.add(1);
     // The image's code, until the call returns to this frame.
@@ -2027,9 +2540,11 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
   }
 }
 
-/// A return that has something to release, or a value that owns storage.
+/// A return that has something to release, or a value that owns storage:
+/// leaves `Vm::pc`, `Vm::base` and `Vm::sp` where the caller goes on, and
+/// returns what the call pays or gets back (`Ins::fuel`).
 #[inline(never)]
-unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var, rest: i64) -> Step {
+unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> i64 {
   // SAFETY: Running, inside a call: `sp` has an activation, and the call
   // instruction and the frame in it are its caller's.
   unsafe {
@@ -2071,10 +2586,8 @@ unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var, rest: i64) -> St
       vm.program = framed;
       vm.consts = (&*framed).consts.as_ptr();
     }
-    Step {
-      pc: caller.pc.add(2),
-      rest: rest - i64::from(call.fuel),
-    }
+    vm.pc = caller.pc.add(2);
+    i64::from(call.fuel)
   }
 }
 

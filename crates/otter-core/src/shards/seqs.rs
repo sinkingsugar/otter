@@ -147,6 +147,13 @@ pub struct XPendCompiled {
   collection: Collection,
 }
 
+impl XPendCompiled {
+  /// The variable, if it is a String.
+  pub(crate) fn text(&self) -> Option<Binding> {
+    matches!(self.collection, Collection::String).then_some(self.binding)
+  }
+}
+
 /// `AppendTo` (`FRONT` false) and `PrependTo`.
 pub struct XPend<const FRONT: bool>;
 impl<const FRONT: bool> XPend<FRONT> {

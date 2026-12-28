@@ -12,7 +12,9 @@
 //! checks the values it finds: a wrong type is the slow path of the same
 //! instruction. Only one thing is taken from the types unchecked: that a
 //! slot of a plain type holds nothing to release. If that were wrong, the
-//! value would leak; it would never be read as something else.
+//! value would leak; it would never be read as something else. And one thing
+//! from the code itself: that a loop's counter is an Int where the loop jumps
+//! back (`Translator::counts`).
 //!
 //! **Fuel** is one unit an instruction of the flow (`inline::Instruction`),
 //! whatever the code here makes of it. `At` keeps, for each register
@@ -57,14 +59,15 @@ fn place(kind: Ref, index: usize) -> Ref {
 #[repr(u8)]
 pub(crate) enum Code {
   // The first fifteen: `FIRST`.
-  /// `a` (plain) becomes a copy of `b` (any).
-  Copy,
+  /// `a` (plain) becomes a copy of `b`.
+  CopySlot,
   // Int and Float arithmetic into `a` (plain): `b` with `c`; `I`, with the
   // number `c` itself; `K`, with the Float at the byte `c` of the constants.
   AddInt,
   AddIntI,
-  /// `a` (any) counts one up.
-  Inc,
+  // `AddIntI` and `Inc`, then the `LoopBackInt` that comes next.
+  AddIntILoop,
+  IncLoop,
   /// `a` becomes the entry of the table `b` (any) at the number `c`.
   TakeSlot,
   /// A copy of `b` (any) becomes the entry at the number `c` of the table `a`
@@ -77,13 +80,12 @@ pub(crate) enum Code {
   /// Ends a call with `b` as its output. `x`: `RELEASES`, then the slots to
   /// release are listed in `Program::lists` from `a` on, after how many.
   Return,
-  /// `a` not at zero counts down and jumps to `c`.
-  LoopBack,
+  /// `AddIntI`, then the `Call` that comes next.
+  AddIntICall,
   LessIntI,
   LessEqualIntI,
   MoreIntI,
   MoreEqualIntI,
-  EqualIntI,
   NotEqualIntI,
   // Jumps to `c` when the comparison holds of `a` and `b`; `I`, with the
   // number `b` itself; `K`, with the Float at the byte `b` of the constants.
@@ -91,6 +93,11 @@ pub(crate) enum Code {
   LessEqualInt,
   MoreInt,
   MoreEqualInt,
+  EqualIntI,
+  /// `LoopBack` of a counter known to be an Int: `Translator::counts`.
+  LoopBackInt,
+  /// `a` not at zero counts down and jumps to `c`.
+  LoopBack,
   LessFloat,
   LessEqualFloat,
   MoreFloat,
@@ -110,6 +117,25 @@ pub(crate) enum Code {
   Jump,
   /// `a` at zero jumps to `c`; otherwise it counts down.
   LoopTest,
+  // Twelve that read the Int the instruction before them made from the
+  // loop's register (`chain`); it is in its slot too: `a` of these,
+  LessIntIC,
+  LessEqualIntIC,
+  MoreIntIC,
+  MoreEqualIntIC,
+  EqualIntIC,
+  NotEqualIntIC,
+  // and `b` of these.
+  AddIntC,
+  AddIntIC,
+  SubIntC,
+  MulIntC,
+  MulIntIC,
+  ModIntIC,
+  /// `a` (any) counts one up.
+  Inc,
+  /// `a` (plain) becomes a copy of `b` (any).
+  Copy,
   /// `a` (any) becomes a copy of `b` (any), and what it held is released.
   Assign,
   /// `a` (any) takes the value of `b`, which is left plain.
@@ -153,19 +179,30 @@ pub(crate) enum Code {
   /// `x`, here and in the next two, `b` may be taken: nothing reads it again,
   /// and it is released if it is still there.
   Push,
+  /// The text `b` (any) goes at the end of the text `a` (any).
+  Append,
   /// A copy of `b` (any) becomes the entry of the table `a` (any) under the
   /// key `c` (any).
   SetKey,
   /// Fails unless whether `a` equals `b` (any) is `x`, its first bit; with
   /// `BORROWED`, `a` is a loan in the temporary, which ends.
   Assert,
+  // `BORROWED` in these two and in `Count`: as for `TakeLent`.
   /// `a` becomes the number `b` as an Int, or as a Float.
   ToInt,
   ToFloat,
+  /// `a` becomes the text of `b` (any).
+  ToText,
+  /// `a` becomes how many elements or characters `b` (any) has.
+  Count,
   /// `a` becomes `b` if it is a number or a Bool with the tag `x`; else what
   /// the shard makes of it. `ENDS`: `b` is the temporary, which
   /// nothing reads again.
   Expect,
+  /// `a` becomes the element at `c` (any) of the collection `b` (any), a
+  /// table's in key order; with `x`, what a loop's index name is there: the
+  /// key, or the index itself.
+  Element,
   /// `a` becomes what the leaf shard makes of `b` (any).
   Leaf,
   /// `a` becomes what the flow's own instruction makes of `b` (any).
@@ -202,6 +239,9 @@ pub(crate) enum Code {
 pub(crate) const RELEASES: u8 = 1;
 /// `x` of a call: its output goes where something may be to release.
 pub(crate) const OWNS: u8 = 2;
+/// `x` of a call alone: its caller has nothing to release and only returns
+/// what it outputs, so a return from it may go on to that caller's own.
+pub(crate) const TAIL: u8 = 16;
 
 /// `x` of what reads the temporary: it holds the bits of a value something
 /// else owns, without a reference counted. It is forgotten, not released,
@@ -220,20 +260,20 @@ pub(crate) const ENDS: u8 = 128;
 pub(crate) static FIRST: [Code; 256] = {
   let mut first = [OTHER; 256];
   let own = [
-    Code::Copy,
+    Code::CopySlot,
     Code::AddInt,
     Code::AddIntI,
-    Code::Inc,
+    Code::AddIntILoop,
+    Code::IncLoop,
     Code::TakeSlot,
     Code::SetSlot,
     Code::Call,
     Code::Return,
-    Code::LoopBack,
+    Code::AddIntICall,
     Code::LessIntI,
     Code::LessEqualIntI,
     Code::MoreIntI,
     Code::MoreEqualIntI,
-    Code::EqualIntI,
     Code::NotEqualIntI,
   ];
   let mut i = 0;
@@ -252,6 +292,54 @@ pub(crate) static FIRST: [Code; 256] = {
   first
 };
 pub(crate) const OTHER: Code = Code::LessInt;
+
+/// `x` of what makes an Int: what comes next, for the loop to tell apart
+/// there without a look at it. The instructions that read the Int from the
+/// loop's register, and what else often follows; sixteen, as for `FIRST`.
+pub(crate) mod then {
+  use super::Code;
+  /// None of the others.
+  pub(crate) const OTHER: u8 = 0;
+  /// Set with the others: a branch on it is cheaper than a second jump.
+  pub(crate) const KNOWN: u8 = 128;
+  pub(crate) const ADD_INT_C: u8 = 1;
+  pub(crate) const ADD_INT_I_C: u8 = 2;
+  pub(crate) const SUB_INT_C: u8 = 3;
+  pub(crate) const MUL_INT_C: u8 = 4;
+  pub(crate) const MUL_INT_I_C: u8 = 5;
+  pub(crate) const MOD_INT_I_C: u8 = 6;
+  pub(crate) const LESS_INT_I_C: u8 = 7;
+  pub(crate) const LESS_EQUAL_INT_I_C: u8 = 8;
+  pub(crate) const MORE_INT_I_C: u8 = 9;
+  pub(crate) const MORE_EQUAL_INT_I_C: u8 = 10;
+  pub(crate) const EQUAL_INT_I_C: u8 = 11;
+  pub(crate) const NOT_EQUAL_INT_I_C: u8 = 12;
+  pub(crate) const LOOP_BACK_INT: u8 = 13;
+  pub(crate) const RETURN: u8 = 14;
+  pub(crate) const INC_LOOP: u8 = 15;
+
+  pub(crate) fn of(code: Code) -> u8 {
+    let which = match code {
+      Code::AddIntC => ADD_INT_C,
+      Code::AddIntIC => ADD_INT_I_C,
+      Code::SubIntC => SUB_INT_C,
+      Code::MulIntC => MUL_INT_C,
+      Code::MulIntIC => MUL_INT_I_C,
+      Code::ModIntIC => MOD_INT_I_C,
+      Code::LessIntIC => LESS_INT_I_C,
+      Code::LessEqualIntIC => LESS_EQUAL_INT_I_C,
+      Code::MoreIntIC => MORE_INT_I_C,
+      Code::MoreEqualIntIC => MORE_EQUAL_INT_I_C,
+      Code::EqualIntIC => EQUAL_INT_I_C,
+      Code::NotEqualIntIC => NOT_EQUAL_INT_I_C,
+      Code::LoopBackInt => LOOP_BACK_INT,
+      Code::Return => RETURN,
+      Code::IncLoop => INC_LOOP,
+      _ => return OTHER,
+    };
+    which | KNOWN
+  }
+}
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -373,7 +461,24 @@ impl Framed {
     let (entries, mesh) = (t.entries(), t.mesh);
     drop(t);
     #[cfg(any(debug_assertions, feature = "output-checks"))]
-    super::verify::verify(&program, 0, &super::verify::Bounds { frame, mesh });
+    {
+      let mut starts = vec![0];
+      let returns = |i: &Instruction| matches!(i.op, Op::Fallback | Op::VmCall | Op::CallFlat);
+      for (pc, _) in flow.code.iter().enumerate().filter(|(_, i)| returns(i)) {
+        starts.extend(
+          usize::try_from(entries[pc + 1])
+            .ok()
+            .filter(|_| entries[pc + 1] != u32::MAX),
+        );
+      }
+      let bounds = super::verify::Bounds {
+        frame,
+        mesh,
+        starts: &starts,
+        ir: &flow.code,
+      };
+      super::verify::verify(&program, 0, &bounds);
+    }
     Framed {
       program,
       entries,
@@ -458,7 +563,12 @@ impl Program {
     super::verify::verify(
       self,
       header + 1,
-      &super::verify::Bounds { frame: reach, mesh },
+      &super::verify::Bounds {
+        frame: reach,
+        mesh,
+        starts: &[header + 1],
+        ir: &body.flow.code,
+      },
     );
     Added {
       entry: header + 1,
@@ -481,14 +591,17 @@ impl Program {
     };
     let relative = |i: usize, by: u32| (i as i64 + i64::from(by as i32) / 16).to_string();
     let line = |(i, (ins, at)): (usize, (&Ins, &At))| {
-      let (b, c) = match ins.code {
+      let (b, c) = match plain(ins.code) {
         Code::Call => (relative(i, ins.b), show(ins.c)),
         Code::AddIntI | Code::MulIntI | Code::ModIntI => (show(ins.b), (ins.c as i32).to_string()),
         code if jumps(code) => {
           let b = match code {
-            _ if code as u8 >= Code::LessIntI as u8 && code as u8 <= Code::NotEqualIntI as u8 => {
-              (ins.b as i32).to_string()
-            }
+            Code::LessIntI
+            | Code::LessEqualIntI
+            | Code::MoreIntI
+            | Code::MoreEqualIntI
+            | Code::EqualIntI
+            | Code::NotEqualIntI => (ins.b as i32).to_string(),
             _ => show(ins.b),
           };
           (b, format!("-> {}", relative(i, ins.c)))
@@ -517,7 +630,66 @@ impl Program {
 }
 
 pub(crate) fn jumps(code: Code) -> bool {
-  (code as u8) >= Code::LoopBack as u8 && (code as u8) <= Code::LoopTest as u8
+  (code as u8) >= Code::LessIntI as u8 && (code as u8) <= Code::NotEqualIntIC as u8
+}
+
+/// Whether the instruction leaves the Int it made in the loop's register too
+/// (`vm::execute`'s `made`), and nothing else can have it there when the
+/// next one runs.
+pub(crate) fn makes_int(code: Code) -> bool {
+  use Code::*;
+  matches!(code, AddInt | AddIntI | SubInt | MulInt | MulIntI | ModIntI)
+    || chain(code).is_some_and(makes_int)
+}
+
+/// Of an instruction that reads the Int the one before it made from the
+/// loop's register: the one that reads it from its slot.
+#[inline]
+pub(crate) fn chain(code: Code) -> Option<Code> {
+  Some(match code {
+    Code::AddIntC => Code::AddInt,
+    Code::AddIntIC => Code::AddIntI,
+    Code::SubIntC => Code::SubInt,
+    Code::MulIntC => Code::MulInt,
+    Code::MulIntIC => Code::MulIntI,
+    Code::ModIntIC => Code::ModIntI,
+    Code::LessIntIC => Code::LessIntI,
+    Code::LessEqualIntIC => Code::LessEqualIntI,
+    Code::MoreIntIC => Code::MoreIntI,
+    Code::MoreEqualIntIC => Code::MoreEqualIntI,
+    Code::EqualIntIC => Code::EqualIntI,
+    Code::NotEqualIntIC => Code::NotEqualIntI,
+    _ => return None,
+  })
+}
+
+/// The instruction as it is without the loop's register, or the call after
+/// it.
+pub(crate) fn plain(code: Code) -> Code {
+  match code {
+    Code::AddIntICall | Code::AddIntILoop => Code::AddIntI,
+    Code::IncLoop => Code::Inc,
+    code => chain(code).unwrap_or(code),
+  }
+}
+
+/// The other way round.
+fn chained(code: Code) -> Option<Code> {
+  Some(match code {
+    Code::AddInt => Code::AddIntC,
+    Code::AddIntI => Code::AddIntIC,
+    Code::SubInt => Code::SubIntC,
+    Code::MulInt => Code::MulIntC,
+    Code::MulIntI => Code::MulIntIC,
+    Code::ModIntI => Code::ModIntIC,
+    Code::LessIntI => Code::LessIntIC,
+    Code::LessEqualIntI => Code::LessEqualIntIC,
+    Code::MoreIntI => Code::MoreIntIC,
+    Code::MoreEqualIntI => Code::MoreEqualIntIC,
+    Code::EqualIntI => Code::EqualIntIC,
+    Code::NotEqualIntI => Code::NotEqualIntIC,
+    _ => return None,
+  })
 }
 
 /// Nothing after it runs unless something jumps there.
@@ -568,8 +740,12 @@ struct Point {
   arrives: bool,
   /// The value is read from here on.
   live: bool,
-  /// The earliest instruction something arrives from: 0, from the engine.
+  /// The earliest and the latest instruction something arrives from: 0 and
+  /// the greatest number, from the engine.
   from: u32,
+  until: u32,
+  /// A later instruction jumps back here.
+  again: bool,
   /// Not translated: nothing reads the slot it sets, or a constructor keeps
   /// the entry it is part of reading.
   skipped: bool,
@@ -720,6 +896,8 @@ impl<'a> Translator<'a> {
       arrives: false,
       live: false,
       from: u32::MAX,
+      until: 0,
+      again: false,
       skipped: false,
       state: None,
       label: u32::MAX,
@@ -731,6 +909,8 @@ impl<'a> Translator<'a> {
       if let Some(target) = i.jump_target() {
         let point = &mut points[target as usize];
         (point.arrives, point.from) = (true, point.from.min(pc as u32));
+        point.until = point.until.max(pc as u32);
+        point.again |= target as usize <= pc;
       }
       let returns = match i.op {
         Op::Fallback => true,
@@ -738,7 +918,8 @@ impl<'a> Translator<'a> {
         _ => false,
       };
       if returns {
-        (points[pc + 1].arrives, points[pc + 1].from) = (true, 0);
+        let point = &mut points[pc + 1];
+        (point.arrives, point.from, point.until) = (true, 0, u32::MAX);
       }
     }
     Translator {
@@ -804,7 +985,9 @@ impl<'a> Translator<'a> {
     self.pass();
     self.detour();
     self.rotate();
+    self.gather_calls();
     self.price();
+    self.join_pairs();
   }
 
   /// `Framed::entries`, for code the engine comes back to.
@@ -887,6 +1070,7 @@ impl<'a> Translator<'a> {
         Op::Inc(_)
         | Op::LoopTest(..)
         | Op::Push(_)
+        | Op::Append(_)
         | Op::SetSlot(..)
         | Op::SetKey(_)
         | Op::Element(..)
@@ -986,6 +1170,7 @@ impl<'a> Translator<'a> {
           | Op::Inc(Binding::Local(s))
           | Op::LoopTest(Binding::Local(s), _)
           | Op::Push(Binding::Local(s))
+          | Op::Append(Binding::Local(s))
           | Op::SetSlot(Binding::Local(s), _)
           | Op::Clear(Binding::Local(s)) => s == slot,
           Op::SetKey(ref at) => at.0 == Binding::Local(slot),
@@ -1219,6 +1404,10 @@ impl<'a> Translator<'a> {
 
   /// An instruction that costs nothing: a move between places.
   fn free(&mut self, pc: usize, code: Code, x: u8, a: u32, b: u32, c: u32) {
+    let code = match code {
+      Code::Copy if b & KIND_MASK == FRAME => Code::CopySlot,
+      code => code,
+    };
     if self.emitting {
       self.out.code.push(Ins {
         code,
@@ -1250,6 +1439,7 @@ impl<'a> Translator<'a> {
       self.free(pc, Code::Jump, 0, 0, 0, next);
       self.straight = 0;
     }
+    let code = self.chained(code, a, b);
     self.free(pc, code, x, a, b, c);
     let cost = u16::try_from(self.pending).expect("a straight line is short");
     let at = self.costs.last_mut().expect("just pushed");
@@ -1258,6 +1448,26 @@ impl<'a> Translator<'a> {
     self.pending = 0;
     if ends(code) {
       self.straight = 0;
+    }
+  }
+
+  /// `code`, or, when the instruction just before made the Int it reads, and
+  /// nothing else gets here, the form of it that has it already.
+  fn chained(&self, code: Code, a: u32, b: u32) -> Code {
+    let Some(chained) = chained(code) else {
+      return code;
+    };
+    let reads = if jumps(code) { a } else { b };
+    match self.out.code.last() {
+      Some(last)
+        if !self.literal
+          && self.out.code.len() > self.block
+          && makes_int(last.code)
+          && last.a == reads =>
+      {
+        chained
+      }
+      _ => code,
     }
   }
 
@@ -1297,6 +1507,10 @@ impl<'a> Translator<'a> {
         Op::Take(..) | Op::TakeSlot(..) => true,
         Op::Equal(..) => self.read_by_jump(next).is_some(),
         Op::Assert(..) => !self.points[next + 1].live,
+        Op::Count => true,
+        Op::Leaf(ref leaf, _) => {
+          matches!(leaf.convert, Some(Convert::Int | Convert::Float))
+        }
         _ => false,
       };
     reads.then_some(next)
@@ -1612,6 +1826,19 @@ impl<'a> Translator<'a> {
         self.emit(pc, Code::Push, u8::from(takes), to, from, 0);
         self.done(pc, next, state)
       }
+      Op::Append(b) => {
+        let to = self.binding(*b);
+        let mut state = state;
+        // A text put at its own end is itself as it was.
+        if is_binding(state.loc, *b) {
+          let from = self.source(state.loc);
+          self.free(pc, Code::Copy, 0, self.temp_ref(), from, 0);
+          state = FRESH;
+        }
+        let from = self.source(state.loc);
+        self.emit(pc, Code::Append, 0, to, from, 0);
+        self.done(pc, next, state)
+      }
       Op::SetSlot(..) | Op::SetKey(_) => {
         let (b, code) = match op {
           Op::SetSlot(b, _) => (*b, Code::SetSlot),
@@ -1715,7 +1942,9 @@ impl<'a> Translator<'a> {
           let from = places[i];
           self.out.lists.truncate(list);
           self.release(pc, state);
-          self.emit(pc, Code::SetSlot, 0, to, from, i as u32);
+          let takes =
+            matches!(operands[i], Operand::Bound(Binding::Local(s)) if self.last_read(s, pc));
+          self.emit(pc, Code::SetSlot, u8::from(takes), to, from, i as u32);
         } else if let Some(joins) = text {
           self.release(pc, state);
           // Both have run when it can fail, as the second.
@@ -1742,16 +1971,18 @@ impl<'a> Translator<'a> {
       | Op::Rebuild(..)
       | Op::Leaf(..) => {
         let b = self.source(state.loc);
-        if let Op::Element(i, _) | Op::EntryKey(i) | Op::Rebuild(i, _) = op {
-          self.binding(*i);
-        }
+        let at = match op {
+          Op::Element(i, _) | Op::EntryKey(i) | Op::Rebuild(i, _) => self.binding(*i),
+          _ => 0,
+        };
         let (slot, covers) = self.any_target(pc);
-        let mut x = 0;
+        let mut x = u8::from(matches!(op, Op::EntryKey(_)));
         let mut expect = |tag| {
           x = tag;
           Code::Expect
         };
         let code = match op {
+          Op::Leaf(leaf, ..) if leaf.convert == Some(Convert::Text) => Code::ToText,
           Op::Leaf(leaf, ..) if b & KIND_MASK == FRAME => match leaf.convert {
             Some(Convert::Int) => Code::ToInt,
             Some(Convert::Float) => Code::ToFloat,
@@ -1761,6 +1992,8 @@ impl<'a> Translator<'a> {
             _ => Code::Leaf,
           },
           Op::Leaf(..) => Code::Leaf,
+          Op::Count => Code::Count,
+          Op::Element(..) | Op::EntryKey(_) => Code::Element,
           _ => Code::Generic,
         };
         let mut state = state;
@@ -1770,7 +2003,10 @@ impl<'a> Translator<'a> {
           state.owned = false;
           x |= if slot == self.temp { 0 } else { ENDS };
         }
-        self.emit(pc, code, x, place(FRAME, slot), b, 0);
+        if self.lent == pc {
+          x |= BORROWED;
+        }
+        self.emit(pc, code, x, place(FRAME, slot), b, at);
         let kind = match op {
           Op::Count | Op::IterLen(_) => Kind::Int,
           Op::Leaf(_, kind) => *kind,
@@ -1779,6 +2015,42 @@ impl<'a> Translator<'a> {
         self.any_result(pc, state, slot, covers, kind)
       }
       Op::VmCall | Op::CallFlat => self.call_site(pc, state),
+    }
+  }
+
+  /// Whether nothing reads what `slot` holds once instruction `pc` did,
+  /// before it is set again: it, and the slot it may be another name for,
+  /// are set in one place and read in one, each time the one after the
+  /// other, and no other slot is a name for it.
+  fn last_read(&self, slot: usize, pc: usize) -> bool {
+    let (mut slot, mut read, mut names) = (slot, pc, 0);
+    loop {
+      let u = &self.uses[slot];
+      let set = u.set_at as usize;
+      let once = (u.sets, u.reads, u.read_at as usize) == (1, 1, read);
+      if !once || !u.private || u.plain || set == 0 || set >= read {
+        return false;
+      }
+      match u.alias {
+        None => {
+          let here = Some(Loc::Slot(slot as u32));
+          let others = self.uses.iter().filter(|u| u.alias == here).count();
+          // Whoever reads came by the setting, and has not read since.
+          let one_way = |p: &Point| p.from as usize >= set && !p.again;
+          return others == names
+            && pc - set <= 256
+            && self.points[set + 1..=pc].iter().all(one_way);
+        }
+        // `from | Set(slot)`, and nothing else reads what `from` left.
+        Some(Loc::Slot(from))
+          if !self.points[set + 1].live
+            && matches!(self.ir[set - 1].op, Op::Get(Binding::Local(s)) if s == from as usize) =>
+        {
+          (slot, read) = (from as usize, set - 1);
+          names += 1;
+        }
+        Some(_) => return false,
+      }
     }
   }
 
@@ -1898,9 +2170,17 @@ impl<'a> Translator<'a> {
       slots: slots as u32,
     };
     if self.body.is_none() {
-      // The engine's frame has no room for arguments: they are read, and
-      // copied, when the call is made.
-      site.owned = u64::MAX;
+      // The engine's frame has no room for arguments: they are read when the
+      // call is made. What a slot of the frame or a constant holds is lent,
+      // since the frame does not run meanwhile; the mesh's may change.
+      let lent = |i: usize, lend: bool| if i < MASKED && lend { 1 << i } else { 0 };
+      for (i, argument) in call.args.iter().enumerate() {
+        site.lent |= lent(i, !matches!(argument, Operand::Bound(Binding::Mesh(_))));
+      }
+      if takes_input {
+        site.lent |= lent(slots - 1, matches!(state.loc, Loc::Slot(_) | Loc::Const(_)));
+      }
+      site.owned = !site.lent;
       let input = if takes_input {
         self.source(state.loc)
       } else {
@@ -2052,6 +2332,7 @@ impl<'a> Translator<'a> {
         continue;
       };
       let test = self.out.code[top as usize];
+      let counts = test.code == Code::LoopTest && self.counts(top as usize, i);
       let (at, cost) = (
         self.out.at[top as usize],
         self.costs[(top as usize).wrapping_sub(self.start)],
@@ -2064,7 +2345,7 @@ impl<'a> Translator<'a> {
       }
       let before = self.costs[i - self.start].taken;
       self.out.code[i] = Ins {
-        code: code.0,
+        code: if counts { Code::LoopBackInt } else { code.0 },
         x: code.1,
         c: top + 1,
         ..test
@@ -2076,6 +2357,89 @@ impl<'a> Translator<'a> {
         through: before + cost.taken,
         taken: before + cost.through,
       };
+    }
+  }
+
+  /// Whether the counter the `LoopTest` at `top` found to be an Int is one
+  /// at the jump back at `from` too, by the flow's own instructions: nothing
+  /// between the two writes it, and whatever arrives between them, by a jump
+  /// or when the engine goes on, comes from between them as well, so it came
+  /// by the test. `verify` looks at the same on the code this becomes.
+  fn counts(&self, top: usize, from: usize) -> bool {
+    let (test, jump) = (self.out.at[top].pc as usize, self.out.at[from].pc as usize);
+    let Op::LoopTest(Binding::Local(counter), _) = self.ir[test].op else {
+      return false;
+    };
+    (test + 1..=jump).all(|pc| {
+      let (i, point) = (&self.ir[pc], &self.points[pc]);
+      let inside = point.from as usize >= test && point.until as usize <= jump;
+      // A leaf may write any slot it knows of.
+      (!point.arrives || inside) && !i.mentions_local(counter)
+    })
+  }
+
+  /// Adding a number to make a call's input goes after the copies of its
+  /// other arguments, next to the call (`AddIntICall`). They read and write
+  /// other slots, and hold nothing if it fails.
+  fn gather_calls(&mut self) {
+    if self.literal || self.body.is_none() {
+      return;
+    }
+    let temp = self.temp_ref();
+    let plain = |code: &Ins| matches!(code.code, Code::Copy | Code::CopySlot);
+    for (call, _) in &self.calls {
+      let code = &self.out.code[self.start..*call];
+      let copies = code.iter().rev().take_while(|i| plain(i)).count();
+      let first = *call - copies;
+      // Into the input's own slot: nothing jumps between it and the call
+      // (`feeds`).
+      let adds = |i: &Ins| matches!(i.code, Code::AddIntI | Code::AddIntIC) && i.a > temp;
+      if copies == 0 || !code[..code.len() - copies].last().is_some_and(adds) {
+        continue;
+      }
+      let add = &mut self.out.code[first - 1];
+      // The last Int is another by then.
+      add.code = Code::AddIntI;
+      self.out.code[first - 1..*call].rotate_left(1);
+      self.out.at[first - 1..*call].rotate_left(1);
+      self.costs[first - 1 - self.start..*call - self.start].rotate_left(1);
+    }
+  }
+
+  /// What an instruction can do together with the one before it, or after.
+  fn join_pairs(&mut self) {
+    if self.literal {
+      return;
+    }
+    let code = &mut self.out.code[self.start..];
+    for i in 1..code.len() {
+      let joined = match (code[i - 1].code, code[i].code) {
+        (Code::AddIntI, Code::Call) => Code::AddIntICall,
+        // Where every instruction ends in its own jump, two do as well, and
+        // a loop of nothing else came out slower with one.
+        (Code::AddIntI, Code::LoopBackInt) if !cfg!(direct_dispatch) => Code::AddIntILoop,
+        (Code::Inc, Code::LoopBackInt) => Code::IncLoop,
+        (code, _) => code,
+      };
+      code[i - 1].code = joined;
+    }
+    for i in 0..code.len() {
+      if makes_int(code[i].code) {
+        code[i].x = then::of(code[i + 1].code);
+      }
+      if code[i].code != Code::Call {
+        continue;
+      }
+      let Ins {
+        x: 0, c: output, ..
+      } = code[i]
+      else {
+        continue;
+      };
+      // Past the site.
+      if matches!(code[i + 2], Ins { code: Code::Return, x: 0, b, .. } if b == output) {
+        code[i].x = TAIL;
+      }
     }
   }
 

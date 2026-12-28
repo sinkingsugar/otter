@@ -153,13 +153,17 @@ impl LeafShard for Join {
   fn activate(sep: &Operand, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
     let sep = text_of(sep, ctx);
     let items = input.as_seq().unwrap_or(&[]);
-    join(items.iter(), &sep).map(Flow::Next)
+    join(items.iter(), &sep, Var::string).map(Flow::Next)
   }
 }
 
 /// The items, all Strings, with `separator` between them.
-pub(crate) fn join<'a>(items: impl Iterator<Item = &'a Var>, separator: &str) -> Result<Var> {
-  build_text(|out| {
+pub(crate) fn join<'a, T>(
+  items: impl Iterator<Item = &'a Var>,
+  separator: &str,
+  done: impl FnOnce(&str) -> T,
+) -> Result<T> {
+  let write = |out: &mut String| {
     for (i, item) in items.enumerate() {
       let Some(s) = item.as_str() else {
         return Err(fail(
@@ -173,7 +177,8 @@ pub(crate) fn join<'a>(items: impl Iterator<Item = &'a Var>, separator: &str) ->
       out.push_str(s);
     }
     Ok(())
-  })
+  };
+  crate::var::write_then(write, done)
 }
 
 // --- String.Split ---
@@ -245,6 +250,10 @@ impl LeafShard for Split {
     let text = input.as_str().unwrap_or("");
     let parts: Vec<Var> = if c.keep {
       text.split_inclusive(&*sep).map(Var::string).collect()
+    } else if let [byte] = *sep.as_bytes()
+      && byte.is_ascii()
+    {
+      split_at(text, byte)
     } else {
       text.split(&*sep).map(Var::string).collect()
     };
@@ -260,6 +269,22 @@ impl LeafShard for Split {
 }
 
 // --- String.Replace ---
+
+/// The parts between the places an ASCII character is at. Counted first, so
+/// that the sequence is made once (from Gemini's entry, dc86d09).
+fn split_at(text: &str, byte: u8) -> Vec<Var> {
+  let count = text.bytes().filter(|b| *b == byte).count();
+  let mut parts = Vec::with_capacity(count + 1);
+  let mut from = 0;
+  for (at, b) in text.bytes().enumerate() {
+    if b == byte {
+      parts.push(Var::string(&text[from..at]));
+      from = at + 1;
+    }
+  }
+  parts.push(Var::string(&text[from..]));
+  parts
+}
 
 static REPLACE_PARAMS: &[ParamDecl] = &[
   decl(

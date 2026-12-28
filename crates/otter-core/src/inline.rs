@@ -18,6 +18,7 @@ use crate::shards::data;
 use crate::shards::iterate::LoopKind;
 use crate::shards::leaf::{self, LeafShard};
 use crate::shards::math::{self, BinOp};
+use crate::shards::seqs;
 use crate::shards::values;
 use crate::types::{Shape, Type};
 use crate::var::{Var, assign, copy};
@@ -86,6 +87,8 @@ pub(crate) enum Op {
   /// otherwise counts down and falls through into the body.
   LoopTest(Binding, u32),
   Push(Binding),
+  /// `AppendTo` of a String variable.
+  Append(Binding),
   SeqMake(Vec<Operand>),
   /// A struct table: its shape and one operand per slot, in key order.
   TableMake(Shape, Vec<Operand>),
@@ -158,8 +161,8 @@ pub struct LeafCall {
   pub(crate) convert: Option<Convert>,
 }
 
-/// The leaf shards the VM knows: conversions between numbers, which it does
-/// itself (anything else they are given goes to the shard), and texts made
+/// The leaf shards the VM knows: conversions of numbers, which it does itself
+/// (anything else they are given goes to the shard), and texts made
 /// of a sequence, which it need not build first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Convert {
@@ -170,6 +173,8 @@ pub(crate) enum Convert {
   ExpectInt,
   ExpectFloat,
   ExpectBool,
+  /// `ToString`.
+  Text,
   /// `String.Format`.
   Format,
   /// `String.Join` with nothing between.
@@ -284,6 +289,8 @@ impl<'a> LeafForm<'a> {
           Some(Convert::ExpectFloat)
         } else if values::expects::<values::ExpectBoolK>(id) {
           Some(Convert::ExpectBool)
+        } else if id == TypeId::of::<values::Pure<values::ToStringOp>>() {
+          Some(Convert::Text)
         } else if id == TypeId::of::<data::StringFormat>() {
           Some(Convert::Format)
         } else if id == TypeId::of::<crate::shards::text::Join>()
@@ -412,6 +419,7 @@ impl Op {
       Op::Take(..) => "take",
       Op::TakeSlot(..) => "take-slot",
       Op::Push(_) => "push",
+      Op::Append(_) => "append",
       Op::SeqMake(_) => "seq-make",
       Op::TableMake(..) => "table-make",
       Op::Arith(..) => "arith",
@@ -529,6 +537,7 @@ impl Instruction {
       | Op::SetSlot(b, _)
       | Op::Inc(b)
       | Op::Push(b)
+      | Op::Append(b)
       | Op::LoopTest(b, _)
       | Op::Clear(b)
       | Op::Element(b, _)
@@ -654,6 +663,9 @@ pub(crate) fn leaf<L: LeafShard>(c: &L::Compiled) -> Option<InlineOp> {
     Op::TableMake(code.shape, code.values.clone())
   } else if id == TypeId::of::<data::Push>() {
     Op::Push(*c.downcast_ref::<Binding>()?)
+  } else if id == TypeId::of::<seqs::XPend<false>>() {
+    let code = c.downcast_ref::<seqs::XPendCompiled>()?;
+    Op::Append(code.text()?)
   } else if let Some(op) = arithmetic(id) {
     Op::Arith(op, c.downcast_ref::<Operand>()?.clone(), Kind::Any)
   } else if id == TypeId::of::<checks::Assert<true>>() {
