@@ -1,0 +1,23 @@
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  {a: 0 b: 0.5 c: "k" d: 0 e: true} | Var(s)
+  0 | Var(x)
+  0 | Var(sum)
+  Repeat({
+    {a: x b: s.b c: s.c d: s.d e: s.e} | Update(s)
+    x | ToFloat = xf
+    {a: s.a b: xf c: s.c d: s.d e: s.e} | Update(s)
+    {a: s.a b: s.b c: s.c d: s.a e: s.e} | Update(s)
+    s.d | Math.Add(sum) | Update(sum)
+    Math.Inc(x)
+  } times: 20000)
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " sum] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main { RunSingle RunSingle })
+@mesh(m)
+@schedule(m main)
+@run(m)

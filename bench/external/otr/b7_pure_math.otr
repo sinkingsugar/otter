@@ -1,0 +1,25 @@
+@fn(RunSingle input: None output: None params: {} {
+  0 | Var(total)
+  0 | Var(x)
+  Time.Now = start-time
+
+  Repeat({
+    x | Math.Add(1) | Math.Add(2) | Math.Add(3) | Math.Multiply(2) | Math.Subtract(1) | Math.Add(5) | Math.Add(total) | Update(total)
+    Math.Inc(x)
+  } times: 1000000)
+
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Time: " elapsed "s (total=" total ")"] | String.Format | Log
+  none
+})
+
+@wire(main {
+  Msg("Cold benchmark follows")
+  RunSingle
+  Msg("Warm benchmark follows")
+  RunSingle
+})
+
+@mesh(m)
+@schedule(m main)
+@run(m)

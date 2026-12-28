@@ -1,0 +1,49 @@
+// Benchmark 3: String Operations
+// Tests string concatenation, splitting, and manipulation
+
+@wire(run-benchmark-single {
+  // Start timing
+  Time.Now >= start-time
+  
+  // String concatenation - build a large string
+  "" >= result
+  ForRange(0 999 {
+    = x
+    ["line_" x ","] | String.Format = line
+    [result line] | String.Join > result
+  })
+  
+  // String splitting
+  result | String.Split(",") = parts
+  
+  // String manipulation - process each part
+  Sequence(processed)
+  parts | ForEach({
+    // Skip empty strings
+    When({Count | IsMore(0)} {
+      // Convert to uppercase and replace LINE with ITEM
+      String.ToUpper
+      Replace(["LINE"] "ITEM")
+      >> processed
+    })
+  })
+  
+  // Calculate elapsed time
+  Time.Now | Sub(start-time) = elapsed
+  
+  // Output results
+  processed | Count = processed-count
+  ["Shards - String ops: " processed-count " items processed"] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+})
+
+@wire(run-benchmark {
+  Msg("Cold benchmark follows")
+  Do(run-benchmark-single)
+  Msg("Warn benchmark follows")
+  Do(run-benchmark-single)
+})
+
+@mesh(main)
+@schedule(main run-benchmark)
+@run(main)

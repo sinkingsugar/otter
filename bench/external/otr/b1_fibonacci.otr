@@ -1,0 +1,27 @@
+@fn(Fib input: Int output: Int params: {} {
+  = n
+  n | If({IsLessEqual(1)} {n} {
+    n | Math.Subtract(1) | Fib = a
+    n | Math.Subtract(2) | Fib = b
+    a | Math.Add(b)
+  })
+})
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  30 | Fib = result
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " result] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main {
+  Msg("Cold benchmark follows")
+  RunSingle
+  Msg("Warm benchmark follows")
+  RunSingle
+})
+
+@mesh(m)
+@schedule(m main)
+@run(m)

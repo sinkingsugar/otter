@@ -1,0 +1,42 @@
+// Benchmark 3: String Operations
+// Tests string concatenation, splitting, and manipulation
+
+@wire(run-benchmark-single {
+  // Start timing
+  Time.Now >= start-time
+
+  // Shards has some special magic in tables... 
+  Table(struct Type: @type({
+    a: Type::Int
+    b: Type::Float
+    c: Type::String
+  }))
+  
+  // Do many read-writes
+  ForRange(0 9999 {
+    = x
+    x | Update(struct "a")
+    Get(struct "a") | Assert.Is(x)
+    x | ToFloat | Update(struct "b")
+    Get(struct "b") | ToInt | Assert.Is(x)
+    x | ToString | Update(struct "c")
+    Get(struct "c") | ToInt | Assert.Is(x)
+  })
+  
+  // Calculate elapsed time
+  Time.Now | Sub(start-time) = elapsed
+  
+  // Output results
+  ["Time: " elapsed "s"] | String.Format | Log
+})
+
+@wire(run-benchmark {
+  Msg("Cold benchmark follows")
+  Do(run-benchmark-single)
+  Msg("Warn benchmark follows")
+  Do(run-benchmark-single)
+})
+
+@mesh(main)
+@schedule(main run-benchmark)
+@run(main)

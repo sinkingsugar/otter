@@ -906,3 +906,23 @@ fn cli_sandbox_flags_ratchet_and_tool_confinement() {
 
   let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The public benchmark's programs compile, and each has its counterparts.
+#[test]
+fn the_benchmark_programs_compile() {
+  let programs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/external");
+  let mut count = 0;
+  for file in std::fs::read_dir(format!("{programs}/otr")).unwrap() {
+    let path = file.unwrap().path();
+    let (code, out, err) = otter(&["check", path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{}: {out}{err}", path.display());
+    let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+    for language in ["lua", "py"] {
+      let other = format!("{programs}/{language}/{name}.{language}");
+      let there = std::path::Path::new(&other).exists();
+      assert!(there || name == "b3_string_ops_join", "{other}");
+    }
+    count += 1;
+  }
+  assert!(count > 30);
+}

@@ -1,0 +1,52 @@
+// Benchmark 2: Dictionary/Table Operations
+// Tests table creation, insertion, lookup, and iteration
+
+@wire(run-benchmark-single {
+  // Start timing
+  Time.Now >= start-time
+  
+  // Create and populate table
+  Table(data)
+  
+  ForRange(0 9999 {
+    = x
+    // Create key string
+    ["key_" x] | String.Format = key
+    // Calculate value
+    x | Mul(2) = value
+    // Insert into table
+    value | Update(data key)
+  })
+  
+  // Lookup operations - sum all values
+  0 >= total
+  ForRange(0 9999 {
+    = x
+    ["key_" x] | String.Format = key
+    data | Take(key) | ExpectInt | Add(total) > total
+  })
+  
+  // Iteration - count all items
+  0 >= count
+  data | ForEach({
+    Inc(count)
+  })
+  
+  // Calculate elapsed time
+  Time.Now | Sub(start-time) = elapsed
+  
+  // Output results
+  ["Shards - Dict ops: " count " items, sum=" total] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+})
+
+@wire(run-benchmark {
+  Msg("Cold benchmark follows")
+  Do(run-benchmark-single)
+  Msg("Warn benchmark follows")
+  Do(run-benchmark-single)
+})
+
+@mesh(main)
+@schedule(main run-benchmark)
+@run(main)

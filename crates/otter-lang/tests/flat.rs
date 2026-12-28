@@ -251,9 +251,12 @@ fn flat_calls_agree_with_frames() {
   println!(
     "seeds {seeds:?}, {plain} of them also without a budget: {flat} calls flat, {refused} refused, {failed} programs failed, {cut} cut short, {invalid} not valid"
   );
+  if seeds.end - seeds.start < 100 {
+    return; // Too few to say anything about the generator.
+  }
   // The generator still makes what this is about.
   assert!(flat > refused, "{flat} flat, {refused} refused");
-  assert!(cfg!(miri) || refused > 0 && failed > 0 && cut > 0);
+  assert!(refused > 0 && failed > 0 && cut > 0);
   assert!(invalid * 5 < seeds.end - seeds.start, "{invalid} not valid");
 }
 

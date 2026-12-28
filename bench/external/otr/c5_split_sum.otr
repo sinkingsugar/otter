@@ -1,0 +1,32 @@
+@fn(Sum input: [Int] output: Int params: {from: Int to: Int} {
+  = items
+  to | Math.Subtract(from) = n
+  n | If({IsLessEqual(1)} {items | Take(from)} {
+    n | Math.Divide(2) | Math.Add(from) = mid
+    items | Sum(from: from to: mid) = a
+    items | Sum(from: mid to: to) = b
+    a | Math.Add(b)
+  })
+})
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  [0] | Var(items)
+  0 | Var(i)
+  Repeat({ Math.Inc(i) i | Push(items) } times: 32767)
+  items | Sum(from: 0 to: 32768) = result
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " result] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main {
+  Msg("Cold benchmark follows")
+  RunSingle
+  Msg("Warm benchmark follows")
+  RunSingle
+})
+
+@mesh(m)
+@schedule(m main)
+@run(m)

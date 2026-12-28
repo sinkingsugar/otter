@@ -1,0 +1,49 @@
+// Benchmark 6: Pure Dict Access (No Type Conversions)
+// Tests only table field update/read performance without conversions
+
+@wire(run-benchmark-single {
+  // Start timing
+  Time.Now >= start-time
+
+  // Create structure
+  Table(struct Type: @type({
+    a: Type::Int
+    b: Type::Int
+    c: Type::Int
+  }))
+
+  // Pure dict access without type conversions
+  ForRange(0 9999 {
+    = x
+
+    // Update and read fields with same type (no conversion)
+    x | Update(struct "a")
+    Get(struct "a") | Assert.Is(x)
+    // struct:a | Assert.Is(x)
+
+    x | Update(struct "b")  // No conversion
+    Get(struct "b") | Assert.Is(x)
+    // struct:b | Assert.Is(x)
+
+    x | Update(struct "c")  // No conversion
+    Get(struct "c") | Assert.Is(x)
+    // struct:c | Assert.Is(x)
+  })
+
+  // Calculate elapsed time
+  Time.Now | Sub(start-time) = elapsed
+
+  // Output results
+  ["Time: " elapsed "s"] | String.Format | Log
+})
+
+@wire(run-benchmark {
+  Msg("Cold benchmark follows")
+  Do(run-benchmark-single)
+  Msg("Warm benchmark follows")
+  Do(run-benchmark-single)
+})
+
+@mesh(main)
+@schedule(main run-benchmark)
+@run(main)

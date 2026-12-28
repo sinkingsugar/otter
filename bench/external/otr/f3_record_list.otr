@@ -1,0 +1,27 @@
+@fn(RunSingle input: None output: None params: {} {
+  Time.Now = start-time
+  0 | Var(sum)
+  0 | Var(x)
+  [] | Var(items)
+  Repeat({
+    x | Math.Mod(27) = units
+    x | Math.Mod(11) | Math.Add(2) = price
+    {units: units price: price} | Push(items)
+    Math.Inc(x)
+  } times: 231)
+  Repeat({
+    items | ForEach(item {
+      item.price | ExpectInt = price
+      item.units | ExpectInt | When({IsMore(12)} {Math.Multiply(price) | Math.Add(sum) | Update(sum)})
+    })
+  } times: 320)
+  Time.Now | Math.Subtract(start-time) = elapsed
+  ["Result: " sum] | String.Format | Log
+  ["Time: " elapsed "s"] | String.Format | Log
+  none
+})
+
+@wire(main { RunSingle RunSingle })
+@mesh(m)
+@schedule(m main)
+@run(m)
