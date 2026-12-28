@@ -31,11 +31,11 @@ pub(crate) struct Stack {
 // during a call, on the thread that runs it.
 unsafe impl Send for Stack {}
 
-const FIRST_SLOTS: usize = 64;
-const FIRST_ACTIVATIONS: usize = 16;
+const FIRST_SLOTS: usize = if crate::SMALL { 16 } else { 64 };
+const FIRST_ACTIVATIONS: usize = if crate::SMALL { 4 } else { 16 };
 /// What stays between calls.
-const KEPT_SLOTS: usize = 1 << 13;
-const KEPT_ACTIVATIONS: usize = 1 << 10;
+const KEPT_SLOTS: usize = if crate::SMALL { 32 } else { 1 << 13 };
+const KEPT_ACTIVATIONS: usize = if crate::SMALL { 8 } else { 1 << 10 };
 
 fn slots(n: usize) -> *mut [Var] {
   let slots: Box<[Var]> = std::iter::repeat_with(|| Var::None).take(n).collect();

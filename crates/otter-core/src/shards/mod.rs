@@ -107,6 +107,9 @@ pub(crate) fn runs_in_vm(ty: &ShardType) -> bool {
       .map(|ty| address(ty))
       .collect();
     sorted.sort_unstable();
+    if crate::SMALL {
+      sorted.shrink_to_fit();
+    }
     sorted
   });
   sorted.binary_search(&address(ty)).is_ok()

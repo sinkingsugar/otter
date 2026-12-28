@@ -131,11 +131,19 @@ impl Image {
       let by = (to - from) * size_of::<crate::vm::code::Ins>() as i64;
       self.program.code[at].b = i32::try_from(by).expect("an image of 2 GiB") as u32;
     }
+    if crate::SMALL {
+      self.program.shrink();
+      self.bodies.shrink_to_fit();
+    }
     Some(first)
   }
 
-  /// Forgets everything, keeping its buffers.
+  /// Forgets everything, keeping its buffers unless memory is short.
   fn clear(&mut self) {
+    if crate::SMALL {
+      *self = Image::default();
+      return;
+    }
     self.program.clear();
     self.bodies.clear();
     self.known.clear();

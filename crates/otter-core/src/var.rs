@@ -2048,7 +2048,7 @@ pub(crate) fn write_then<T, E>(
     static BUFFER: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
   }
   /// A larger one is not kept.
-  const KEPT: usize = 1 << 14;
+  const KEPT: usize = if crate::SMALL { 256 } else { 1 << 14 };
   // Taken, so that a `write` that builds another text has its own.
   let mut buffer = BUFFER.take();
   buffer.clear();

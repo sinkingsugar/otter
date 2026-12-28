@@ -121,8 +121,14 @@ impl<'a> Lexer<'a> {
   /// Like [`Lexer::tokenize`], with the indices of the tokens a `?` follows
   /// (sorted): the last segment of a lenient path (`t.a?`, `.0?`).
   pub fn tokenize_marked(mut self) -> (Vec<Token>, Vec<Problem>, Vec<usize>) {
-    // A token takes three bytes of text or more, mostly.
-    let mut tokens: Vec<Token> = Vec::with_capacity((self.end - self.pos) / 3);
+    // A token takes three bytes of text or more, mostly. On a device the
+    // list grows instead: room for all of them at once is a large piece of a
+    // small heap, and twice what most sources need.
+    let likely = match cfg!(target_os = "espidf") {
+      true => 0,
+      false => (self.end - self.pos) / 3,
+    };
+    let mut tokens: Vec<Token> = Vec::with_capacity(likely);
     loop {
       let spaced = self.skip_trivia();
       let start = self.pos;

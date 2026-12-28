@@ -479,6 +479,9 @@ impl Framed {
       };
       super::verify::verify(&program, 0, &bounds);
     }
+    if crate::SMALL {
+      program.shrink();
+    }
     Framed {
       program,
       entries,
@@ -533,6 +536,15 @@ impl Program {
     self.consts.clear();
     self.sites.clear();
     self.lists.clear();
+  }
+
+  /// Gives back what no code is in.
+  pub(crate) fn shrink(&mut self) {
+    self.code.shrink_to_fit();
+    self.at.shrink_to_fit();
+    self.consts.shrink_to_fit();
+    self.sites.shrink_to_fit();
+    self.lists.shrink_to_fit();
   }
 
   /// Adds the code of a function's body as body `index`.
@@ -848,7 +860,8 @@ thread_local! {
 impl Drop for Translator<'_> {
   fn drop(&mut self) {
     // Not the ones of an unusually long flow.
-    if self.points.capacity() <= 1 << 14 && self.uses.capacity() <= 1 << 14 {
+    const KEPT: usize = if crate::SMALL { 0 } else { 1 << 14 };
+    if self.points.capacity() <= KEPT && self.uses.capacity() <= KEPT {
       SCRATCH.set(Scratch {
         points: std::mem::take(&mut self.points),
         uses: std::mem::take(&mut self.uses),

@@ -39,6 +39,11 @@ pub mod types;
 pub mod var;
 mod vm;
 mod wait;
+
+/// A device, with some 150 KB of heap for everything: working buffers are
+/// not kept from one use to the next, and what stays is cut to size. Elsewhere
+/// both cost time and save nothing that counts.
+pub(crate) const SMALL: bool = cfg!(target_os = "espidf");
 pub mod wire_instance;
 
 pub use args::{Arg, Args};
