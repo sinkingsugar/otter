@@ -94,22 +94,24 @@ pub static CALL: ShardType = ShardType::new(CALL_DESC).implemented_by::<sl::Call
 pub(crate) fn runs_in_vm(ty: &ShardType) -> bool {
   static SORTED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
   let address = |ty: &ShardType| std::ptr::from_ref(ty) as usize;
+  let runs = |ty: &ShardType| {
+    ty.desc.effects == crate::signature::Effects::NONE
+      && ty.desc.lifetime == crate::signature::Lifetime::Stateless
+      && ![&values::STOP, &RETURN]
+        .iter()
+        .any(|exit| address(exit) == address(ty))
+  };
+  if crate::SMALL {
+    // The list would stay for good.
+    return runs(ty) && CATALOG.iter().any(|t| address(t) == address(ty));
+  }
   let sorted = SORTED.get_or_init(|| {
     let mut sorted: Vec<usize> = CATALOG
       .iter()
-      .filter(|ty| {
-        ty.desc.effects == crate::signature::Effects::NONE
-          && ty.desc.lifetime == crate::signature::Lifetime::Stateless
-          && ![&values::STOP, &RETURN]
-            .iter()
-            .any(|exit| address(exit) == address(ty))
-      })
+      .filter(|ty| runs(ty))
       .map(|ty| address(ty))
       .collect();
     sorted.sort_unstable();
-    if crate::SMALL {
-      sorted.shrink_to_fit();
-    }
     sorted
   });
   sorted.binary_search(&address(ty)).is_ok()

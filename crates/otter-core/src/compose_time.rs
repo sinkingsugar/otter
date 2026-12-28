@@ -680,6 +680,11 @@ static SAFE: &[(&ShardType, u32)] = {
 /// Whether a compose-time evaluation may run this shard type. Asked for
 /// every node compose builds, so the list is searched by address.
 pub fn eligible(ty: &ShardType) -> bool {
+  if crate::SMALL {
+    // The list would stay for good.
+    let mut safe = SAFE.iter();
+    return safe.any(|(t, version)| std::ptr::eq(*t, ty) && *version == ty.desc.version);
+  }
   static SORTED: std::sync::OnceLock<Vec<(usize, u32)>> = std::sync::OnceLock::new();
   let sorted = SORTED.get_or_init(|| {
     let mut sorted: Vec<(usize, u32)> = SAFE
