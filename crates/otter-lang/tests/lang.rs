@@ -5503,6 +5503,19 @@ fn a_tool_reports_the_effects_of_its_calls() {
   let waits = load("Pause \"x\"").effects();
   assert!(waits.suspends && waits.time, "{waits:?}");
   assert!(load("\"x\" | Log").effects().io);
+  // A `Maybe` that logs nothing has the effects of its flows alone.
+  let quiet = |action: &str, other: &str| {
+    load(&format!("Maybe({{{action}}} {{{other}}} silent: true)")).effects()
+  };
+  assert_eq!(
+    quiet("\"a\"", "\"b\""),
+    otter_core::signature::Effects::NONE
+  );
+  assert!(quiet("\"a\" | Log", "\"b\"").io);
+  assert!(quiet("\"a\"", "\"b\" | Log").io);
+  assert!(quiet("Pause \"a\"", "\"b\"").suspends);
+  assert!(load("Maybe({\"a\"} {\"b\"})").effects().io);
+  assert!(load("Maybe({\"a\"} {\"b\"} silent: false)").effects().io);
 }
 
 // --- the rest of the core catalog (docs/host-requirements.md §3) ---

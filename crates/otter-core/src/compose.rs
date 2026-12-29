@@ -1097,6 +1097,13 @@ impl ComposeCtx<'_> {
     }
   }
 
+  /// The shard being composed has none of its description's effects with
+  /// these arguments (`Maybe(silent: true)` logs nothing). Before it composes
+  /// its flows, whose effects are added.
+  pub(crate) fn without_own_effects(&mut self) {
+    self.analysis.effects = crate::signature::Effects::NONE;
+  }
+
   /// Effects the shard being composed has beyond its description's,
   /// decided by its arguments (`Once(every:)` reads the clock).
   pub fn add_effects(&mut self, effects: crate::signature::Effects) {

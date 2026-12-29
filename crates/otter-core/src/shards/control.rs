@@ -619,7 +619,7 @@ pub const MAYBE_DESC: ShardDesc = ShardDesc {
   version: 1,
   summary: crate::shard_doc!("Runs `action`; if it fails, runs `else` instead."),
   help: crate::shard_doc!(
-    "With `else`: on success the output is `action`'s, on an activation error (logged unless `silent`) it is `else`'s. Without `else`, Maybe passes its input through either way, as in 1.x: `action` runs for its effects. Cancellation is not caught. Effects of the part of `action` that ran stay."
+    "With `else`: on success the output is `action`'s, on an activation error (logged unless `silent`) it is `else`'s. Without `else`, Maybe passes its input through either way, as in 1.x: `action` runs for its effects. With `silent: true` Maybe itself has no effect: only what its flows have. Cancellation is not caught, nor is a limit of a budgeted run (fuel, its deadline, a value too large): it ends the run. Effects of the part of `action` that ran stay."
   ),
   params: Params::Declared(MAYBE_PARAMS),
   input: InputDesc::Any,
@@ -651,6 +651,11 @@ pub(crate) fn compose_maybe(
   ctx: &mut ComposeCtx<'_>,
 ) -> Result<Composed<MaybeCompiled>> {
   let input = ctx.input();
+  let silent = args.bool("silent").unwrap_or(false);
+  if silent {
+    // Its own is the log, which stays as it is.
+    ctx.without_own_effects();
+  }
   // Action may stop partway, so what it assigns is not definitely assigned.
   let action = ctx.compose_flow_conditional(args.flow("action").expect("decoded"), input)?;
   let error = args.bool("error").unwrap_or(false);
@@ -671,7 +676,7 @@ pub(crate) fn compose_maybe(
   Ok(Composed {
     compiled: MaybeCompiled {
       flows,
-      silent: args.bool("silent").unwrap_or(false),
+      silent,
       error,
     },
     output,
