@@ -17,6 +17,10 @@ Written before any code.
 - **L7. The device.** The ESP32 suites pass on all three chips with the least free heap no lower than now by more than 0.5 KB.
 - The cost of a value limit beside a work limit alone is reported, median and worst; it has no bar.
 
+Added the same day, when the first version was measured, for a host whose scripts take records and give records:
+
+- **L8. Cheap enough to have on.** Beside a work limit alone, a value limit costs at most twice the time on the worst of the 31 programs of `bench/external`, and 6 % in the middle.
+
 ## 2. What counts, and what is refused
 
 `Budget { fuel, .. }.start().limit_values(bytes)`, passed to every `Mesh::tick_budgeted` of the run. For a tool: `CallOptions { fuel, value_bytes, .. }`. An evaluation, `#( )`, has always run so; the same meter does both.
@@ -28,10 +32,13 @@ Under a value limit, whatever makes, grows, copies, compares or prints a value a
 | | Instructions |
 |---|---|
 | Fixed: nothing to count | numbers, jumps, loops; copies, moves and loans, which count a reference; a field of a record; calls and returns, but for the stack and the slots below |
-| Counted before it is done, never by the loop | `Make`, `SetSlot`, `SetKey`, `Push`, `Append`, `Text`, `ToText`, `Count`, `Element`, `Leaf`, `Generic` (a rebuilt table, a lenient path), and `Equal`, `JumpEqual`, `Assert`, `ToInt`, `ToFloat`, `Expect` when what they find owns storage |
+| Nothing to count if the value nests nothing and nothing else holds the record: nothing is allocated, copied or looked at by its size | `SetSlot` |
+| Counted before it is done | `Make`, `SetKey`, `Push`, `Append`, `Text`, `ToText`, `Count`, `Leaf`, `Generic` (a rebuilt table, a lenient path), `SetSlot` otherwise, and `Equal`, `JumpEqual`, `Assert`, `ToInt`, `ToFloat`, `Expect` when what they find owns storage |
 | Counted when the key is 16 bytes or longer | `Take`, `TakeLent` |
 
-Builds with output checks stop if the loop itself does one that counts. The flow's own instructions have a second such list (`Op::audited`); one that says no is refused.
+Counting in full is a walk over each value (`vm::slow`). In the simple cases it comes to a sum of a few sizes, and `vm::counted` works that out: when no value nests others, nothing else holds what is changed, everything is within the value limit, and the fuel at hand pays for it. Anything else, a limit about to be reached above all, goes the full way. Tests hold the two to the same results and the same fuel (`RunBudget::count_in_full`).
+
+Builds with output checks stop if the loop does one that counts and has not paid. The flow's own instructions have a second such list (`Op::audited`); one that says no is refused.
 
 **Beside instructions:** the flat stack where it grows past the 2 KB it starts with, a frame of the engine's that a call site keeps, and a unit for 16 slots a call lets go of.
 
@@ -39,11 +46,13 @@ Builds with output checks stop if the loop itself does one that counts. The flow
 
 | | |
 |---|---|
-| Run | all that `#( )` may use; `Return`, `Stop`, `Keep`, `Once`, `Pause`, `Time.*`; the `String.*` shards, `Slice`, `Bytes.Join`, base64, LEB128, `ToJson`, `FromJson`, `Sort`, `Fail`, `IsInt` and its kin |
-| Refused | `Log` and `Msg` (what the host keeps of them), `Maybe` (what it makes of an error is not counted, and naming a type in one keeps it for good), `Spawn`, `Wait` and handles, `Remove`, `Date.*`, `Probe` |
+| Run | all that `#( )` may use; `Return`, `Stop`, `Keep`, `Once`, `Pause`, `Time.*`; `Maybe` when `silent`; the `String.*` shards, `Slice`, `Bytes.Join`, base64, LEB128, `ToJson`, `FromJson`, `Sort`, `Fail`, `IsInt` and its kin |
+| Refused | `Log` and `Msg` (what the host keeps of them), `Maybe` that is not `silent` (its log), `Spawn`, `Wait` and handles, `Remove`, `Date.*`, `Probe` |
 | Refused | every shard of another crate or a host: files, HTTP, SQL, processes, `Regex.*`, `Hash.*` |
 
 A wire that reaches a refused one, through any function, ends with `uncounted-shard` before it runs. It is looked at once for a wire and a revision of the mesh, so also after a reload. `Analysis::uncounted_shard` says it beforehand.
+
+**Failures.** A program may catch failures in a loop, so one holds little and leaves nothing: a message shows at most 200 characters of a text or a value, and the type of a value is written from the value, where a type used to be made that stays for the life of the process. `Fail` says all the program gives it, and pays for it. A message that becomes a value (`error: true`) is paid for as one.
 
 **Found on the way**, at compile time as well: looking up a long key cost nothing; nor did a `Get` with a default whose type has to look at every element, a map over a table with long keys, or `IndexOf` of a run beyond reading it once. At run time a sequence or table something else held was copied at the price of one entry.
 
@@ -60,7 +69,6 @@ What the bound does not hold:
 - **Without fuel** there is none for the sum, only for each value.
 - **Between runs.** Mesh variables and `Keep` slots stay when a budget is done. A host that starts a new one for each tick bounds each tick.
 - **A value inside others** is limited by what is allocated for it at a time, not by all it holds: a list of ten texts at the limit is no value over it. Compared, printed or returned by a tool it is measured whole. A host that writes out a wire's result itself should ask `compose_time::text_size` first: a small value that shares its parts can print as gigabytes.
-- **Types.** A failure that names the type of a record makes that type, and types stay for the life of the process ([bounded-compiling.md §1](bounded-compiling.md#1-where-it-stands)). One for each run, since nothing goes on after it.
 - **The program itself**: its code and, on its first run, the VM's translation of it.
 
 How much fuel a program spends under a value limit depends on how its calls run, on the flat stack or on frames, and on who else holds what it changes. For one program, input and mesh it is always the same.
@@ -71,26 +79,27 @@ Measured on an i9-14900KF against 6d73e6a.
 
 - **L1: met by the counts, missed by the clock on two programs of 31.** No count of instructions, allocations or bytes rises on x86-64 (Cachegrind) or aarch64 (QEMU); `reload` falls by 0.7 % and six allocations, since a mesh keeps one table of functions where it had copies. The times of `bench/external` have a middle ratio of 1.00 in two sessions of 15 rounds. Over the 3 %: `b6_pure_dict_access` by 8 and 10 %, `f2_filter_table` by 10 % both times. Neither does more: `b6` runs 1 % fewer instructions, `f2` 0.1 % more. `b6` depends on where code is placed: built with 1, 4 and 32 codegen units it is at 0.96, 1.05 and 1.00. `f2` depends on where its values are on the heap: with 0 to 34 unused functions put before the program it is at 0.96 to 1.13, 0.99 in the middle.
 - **L2: met**, §3.
-- **L3: met.** 47 faults were planted, among them a charge left out of each kind of operation and an instruction done by the loop that has to count: each is caught by a test. Eleven were not at first, since a bound on memory does not show work that leaves nothing behind; hence the test of L5.
+- **L3: met.** 83 faults were planted, among them a charge left out of each kind of operation, one too low, and an instruction done by the loop that has to count: each is caught by a test. Some were not at first, since a bound on memory does not show work that leaves nothing behind, and generated programs do not write everything; the tests of L5 and `the_loop_counts_as_in_full` came of that.
 - **L4: met.** 200,000 generated programs, half of them built without the compiler flags: with and without a value limit the same value, failure and mesh, each on the flat stack, on frames and as literal code. 200,000 more of the older test, which has no value limit.
 - **L5: met** for what §2 counts: `an_operation_is_paid_for_by_its_size` holds 24 operations to it.
-- **L6: met.** Tried at each of the first 200 units with nine ways to catch it. Before, a `Maybe` caught that the fuel was out. The next step ended the run all the same, but if there was none, the run completed.
+- **L6: met.** Tried at each of the first 200 units with nine ways to catch it, with a value limit on as well for the seven that may run under one, and with values too large made, grown, compared and printed. Before, a `Maybe` caught that the fuel was out. The next step ended the run all the same, but if there was none, the run completed.
 - **L7: met.** The suites pass on all three chips in CI. Least free heap, before and now: 6,292 and 6,324 bytes on the ESP32, 102,028 and 102,092 on the S3, 38,172 and 38,188 on the C3. A device stores no size for its types, and a mesh has one table of functions where it had copies. The firmware with the suites grows by some 39 KB of flash (1.6 %): 2,418,816 to 2,458,336 bytes on the ESP32.
 
-What a value limit costs, over the 31 programs of `bench/external`, medians of nine rounds:
+- **L8: met.** Beside a work limit alone the worst is 1.48 times (`e4_nested_record`) and the middle 1.00, the same in four sessions within 0.07.
+
+What limits cost, over the 31 programs of `bench/external`, medians of nine rounds:
 
 | | Middle | Most |
 |---|---:|---:|
-| a work limit, beside none | 1.11 to 1.17 | 1.7 to 1.8 (`c4_text_tree`) |
-| a value limit too, beside a work limit | 1.05 to 1.08 | 8 to 10 (`d5_record_five`) |
-| both, beside none | 1.28 to 1.30 | 9 to 11 (`d5_record_five`) |
+| a work limit, beside none | 1.14 | 1.78 (`c4_text_tree`) |
+| a value limit too, beside a work limit | 1.00 | 1.48 (`e4_nested_record`), then 1.28 (`e8_accounts`), 1.11, 1.10, 1.08 |
+| both, beside none | 1.16 | 1.47 (`e4_nested_record`) |
 
-Most programs lose little. Those that set the fields of records or put them together again lose much, since every such instruction leaves the loop: `d5_record_five` 8 to 10 times, `b6_pure_dict_access` 4 to 5, `b4_structured_read_write` 2.9, `b5_pure_conversions` 2.0, `e8_accounts` 1.8. A field that holds a number, set in a record nothing shares, need not count at all; the loop could do it. Not done: this piece was not about speed.
+As first written, with every count in full, `d5_record_five` took 8 to 10 times as long as with a work limit alone, and `b6_pure_dict_access` 4 to 5. What is left is in records inside records: a value that nests others is walked each time it is put into one.
 
 Memory safety: Miri under Stacked and Tree Borrows, on the tests of the VM, the values, the meter, JSON and the shards, on 14 tests of the flat stack and of limits, and on 240 generated programs under each. Clean.
 
 ## 5. Open
 
-- `Maybe` under a value limit. It needs messages that are counted and make no type.
 - A way for a host to say that a shard of its own counts.
-- Speed of records under a value limit, above.
+- Records inside records under a value limit: each is walked again whenever it goes into another. It could be told once how deep it nests.

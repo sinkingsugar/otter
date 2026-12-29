@@ -31,7 +31,7 @@ The row of `a?.b?…` is as it was, 2.4 s and 1.9 GB on the machine of these fig
 
 Two things are not about compiling and came up on the way:
 
-- **Types leak while a program runs.** An error message that says what it got (`expected a sequence, got {…}`) makes the type of the value, and types stay for the life of the process. A loop that catches such an error 400,000 times, each with a record of another key, leaves 99 MB. Any program can do it, under any fuel limit that lets it loop.
+- **Types leak while a program runs.** (Mended 2026-12-29: a message is written from the value and makes no type.) An error message that says what it got (`expected a sequence, got {…}`) makes the type of the value, and types stay for the life of the process. A loop that catches such an error 400,000 times, each with a record of another key, leaves 99 MB. Any program can do it, under any fuel limit that lets it loop.
 - **The hash index of piece 1 had a slope**, mended since ([runtime-recovery.md](runtime-recovery.md) §8.5): adding a key and then looking at the first in key order merged all of them, for a few units of fuel. 200,000 times in turn took 3.2 to 3.5 s, where the binary of f9e0625's worktree takes 0.48 s.
 
 ## 2. Who owns a type
