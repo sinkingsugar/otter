@@ -655,6 +655,9 @@ pub(crate) fn compose_maybe(
   if silent {
     // Its own is the log, which stays as it is.
     ctx.without_own_effects();
+  } else {
+    // What a host keeps of the log is not counted.
+    ctx.does_not_count();
   }
   // Action may stop partway, so what it assigns is not definitely assigned.
   let action = ctx.compose_flow_conditional(args.flow("action").expect("decoded"), input)?;
@@ -731,7 +734,7 @@ impl crate::ControlShard for Maybe {
   fn resume(
     compiled: &MaybeCompiled,
     state: &mut MaybeState,
-    _: &mut crate::ActivationCtx<'_>,
+    ctx: &mut crate::ActivationCtx<'_>,
     input: &Var,
     completion: Option<Result<Var>>,
   ) -> Result<crate::ControlStep> {
@@ -752,6 +755,9 @@ impl crate::ControlShard for Maybe {
         if compiled.flows.len() > 1 {
           *state = MaybeState::Else;
           let else_input = if compiled.error {
+            if let Some(meter) = ctx.meter {
+              meter.allocate(message.len())?;
+            }
             Var::string(&message)
           } else {
             input.clone()
@@ -899,7 +905,10 @@ pub(crate) fn compose_conditions(
 
 #[cold]
 fn no_case(input: &Var) -> Error {
-  Error::Activation(format!("Match: no case matches {input}"))
+  Error::Activation(format!(
+    "Match: no case matches {}",
+    super::values::shown(input)
+  ))
 }
 
 // --- Run ---

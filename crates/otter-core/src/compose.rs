@@ -1149,6 +1149,12 @@ impl ComposeCtx<'_> {
     self.analysis.effects = crate::signature::Effects::NONE;
   }
 
+  /// The shard being composed may not run under a value limit with these
+  /// arguments. Before it composes its flows, so that it is the one named.
+  pub(crate) fn does_not_count(&mut self) {
+    self.analysis.uncounted = true;
+  }
+
   /// Effects the shard being composed has beyond its description's,
   /// decided by its arguments (`Once(every:)` reads the clock).
   pub fn add_effects(&mut self, effects: crate::signature::Effects) {

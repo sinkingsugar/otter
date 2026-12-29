@@ -342,7 +342,7 @@ pub(crate) fn kind_name(value: &Var) -> &'static str {
 #[cold]
 fn take_kind_error(input: &Var, key: &Var) -> Error {
   let (step, needs) = match key {
-    Var::String(k) => (format!(".{}", &***k), "a table"),
+    Var::String(k) => (format!(".{}", super::values::cut(k)), "a table"),
     Var::Int(i) => (format!(".{i}"), "a sequence"),
     _ => return Error::Activation("Take: the key must be an Int or a String".into()),
   };

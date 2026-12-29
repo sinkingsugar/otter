@@ -624,10 +624,7 @@ impl Body<'_> {
           && let Some((call, ty)) = self.call(scope, Some(Ty::Int))
         {
           // The engine's: what this group calls, it calls on frames.
-          let value = match self.counted {
-            true => format!("0 | Match([0 {{{call}}}] default: {{-7}})"),
-            false => format!("Maybe({{{call}}} {{-7}} silent: true)"),
-          };
+          let value = format!("Maybe({{{call}}} {{-7}} silent: true)");
           self.bind(scope, ty, &value);
         }
       }
@@ -1034,14 +1031,8 @@ fn program(seed: u64, old: bool, counted: bool) -> String {
   } else {
     "  {} | Var(t0) 5 | Update(t0 \"k\")\n"
   };
-  // A first call that a failure of does not end the program; under a value
-  // limit `Maybe` may not run.
-  let first = match counted {
-    true => format!("0 | Match([0 {{3 | F0(d: {d}{arguments})}}] default: {{-9}})"),
-    false => format!("Maybe({{3 | F0(d: {d}{arguments})}} {{-9}} silent: true)"),
-  };
   text += &format!(
-    "@fn(Main input: None output: Int params: {{}} uses: [m] mutates: [m] {{\n{table}  {first} = first\n  2 | F0(d: {d}{arguments}) | Math.Add(m) | Math.Add(first)\n}})\n"
+    "@fn(Main input: None output: Int params: {{}} uses: [m] mutates: [m] {{\n{table}  Maybe({{3 | F0(d: {d}{arguments})}} {{-9}} silent: true) = first\n  2 | F0(d: {d}{arguments}) | Math.Add(m) | Math.Add(first)\n}})\n"
   );
   text
 }

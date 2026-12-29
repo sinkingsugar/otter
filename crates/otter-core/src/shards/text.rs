@@ -20,7 +20,9 @@
 use std::sync::Arc;
 
 use super::leaf::{LeafShard, leaf_type};
-use super::values::{Pure, PureOp, fail, meter_bytes, mismatch, one_of, pure_desc};
+use super::values::{
+  Pure, PureOp, fail, meter_bytes, mismatch, one_of, pure_desc, shown, type_shown,
+};
 use super::*;
 use crate::compose_time::Meter;
 use crate::instance::{InstanceCtx, LeafCtx};
@@ -176,7 +178,7 @@ pub(crate) fn join<'a, T>(
       let Some(s) = item.as_str() else {
         return Err(fail(
           "String.Join",
-          &format!("element {i} is {}, not a String", item.type_of()),
+          &format!("element {i} is {}, not a String", type_shown(item)),
         ));
       };
       if i > 0 {
@@ -725,7 +727,7 @@ impl LeafShard for Slice {
       Var::Int(i) => Ok(i),
       other => Err(fail(
         "Slice",
-        &format!("index is {}, not an Int", other.type_of()),
+        &format!("index is {}, not an Int", type_shown(&other)),
       )),
     };
     let from = int(&c.from)?;
@@ -808,7 +810,7 @@ impl PureOp for BytesJoinOp {
       let Some(b) = item.as_bytes() else {
         return Err(fail(
           "Bytes.Join",
-          &format!("element {i} is {}, not Bytes", item.type_of()),
+          &format!("element {i} is {}, not Bytes", type_shown(item)),
         ));
       };
       out.extend_from_slice(b);
@@ -1237,7 +1239,11 @@ impl LeafShard for Fail {
       output: Type::never(),
     })
   }
-  fn activate(_: &(), _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+  fn activate(_: &(), _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    // The message is the program's own: whole, and paid for.
+    if let Some(meter) = ctx.meter() {
+      meter.allocate(input.as_str().map_or(0, str::len))?;
+    }
     Err(Error::Activation(input.text()))
   }
 }
@@ -1272,7 +1278,7 @@ pub fn sort_order(a: &Var, b: &Var) -> Result<std::cmp::Ordering> {
     }
     _ => Err(fail(
       "Sort",
-      &format!("cannot order {} against {}", a.type_of(), b.type_of()),
+      &format!("cannot order {} against {}", type_shown(a), type_shown(b)),
     )),
   }
 }
@@ -1464,7 +1470,10 @@ impl PureOp for FromCodePointsOp {
         None => {
           return Err(fail(
             "String.FromCodePoints",
-            &format!("element {i} ({item}) is not a Unicode scalar value"),
+            &format!(
+              "element {i} ({}) is not a Unicode scalar value",
+              shown(item)
+            ),
           ));
         }
       }
@@ -1606,7 +1615,7 @@ impl PureOp for IntsToBytesOp {
         _ => {
           return Err(fail(
             "IntsToBytes",
-            &format!("element {i} ({item}) is not a byte (0 to 255)"),
+            &format!("element {i} ({}) is not a byte (0 to 255)", shown(item)),
           ));
         }
       }
@@ -1710,7 +1719,7 @@ impl<const END: bool> LeafShard for Pad<END> {
       other => {
         return Err(fail(
           Self::NAME,
-          &format!("width is {}, not an Int", other.type_of()),
+          &format!("width is {}, not an Int", type_shown(&other)),
         ));
       }
     };

@@ -163,8 +163,8 @@ fn the_definition_is_built_under_limits() {
   );
   // A shard that does not count what it makes may be used: then its work is
   // limited, not its values.
-  assert!(with("Maybe({1} silent: true) Repeat({} forever: true)").contains("out of fuel"));
-  assert!(load(t.replace("{definition", "Maybe({1} silent: true)\n{definition")).is_ok());
+  assert!(with("[1] | Var(r) Remove(r {Is(1)}) Repeat({} forever: true)").contains("out of fuel"));
+  assert!(load(t.replace("{definition", "[1] | Var(r) Remove(r {Is(1)})\n{definition")).is_ok());
 }
 
 #[test]

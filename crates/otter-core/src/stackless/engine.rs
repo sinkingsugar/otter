@@ -1009,10 +1009,18 @@ impl Engine {
   fn kept_bytes(&self, child: Handle) -> usize {
     let frame = |h| {
       let f = self.frames.get(h).expect("invocation frame");
-      let composites = f.states.iter().filter(|s| matches!(s, State::Control(_)));
+      let of_composites = f.states.iter().map(|s| match s {
+        // The state of a composite's own is `Maybe`'s, of a byte: no other
+        // that has one runs under a value limit.
+        State::Control(c) if c.custom.is_some() => {
+          std::mem::size_of::<Continuation>() + 2 * std::mem::size_of::<Custom>()
+        }
+        State::Control(_) => std::mem::size_of::<Continuation>(),
+        State::Leaf(_) => 0,
+      });
       std::mem::size_of::<Frame>()
         + f.states.len() * std::mem::size_of::<State>()
-        + composites.count() * std::mem::size_of::<Continuation>()
+        + of_composites.sum::<usize>()
         + std::mem::size_of_val(f.locals())
     };
     self.invocation_frames(child).into_iter().map(frame).sum()

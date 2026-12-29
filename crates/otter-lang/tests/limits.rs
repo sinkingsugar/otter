@@ -251,10 +251,34 @@ fn greedy() -> Vec<(&'static str, String)> {
       "a failure that shows two values",
       r#"1 | ToAny | Var(v) Repeat({ [v v] | ToAny | Update(v) } times: 10) [v 1] | Assert.Is([v 2])"#,
     ),
+    (
+      "failures caught",
+      r#"0 | Var(i) Repeat({ i | ToString = q {} | Var(t) i | Update(t q) Math.Inc(i) Maybe({ t | ToAny | ExpectInt } {0} silent: true) } forever: true)"#,
+    ),
+    (
+      "long failures caught",
+      r#""a" | String.PadEnd(width: 60000) = k Repeat({ Maybe({ k | Fail } silent: true) } forever: true)"#,
+    ),
+    (
+      "messages of failures kept",
+      r#""a" | String.PadEnd(width: 2000) = k [] | Var(all) Repeat({ Maybe({ k | Fail } {Push(all)} error: true silent: true) } forever: true)"#,
+    ),
+    (
+      "failures that quote, kept",
+      r#""a" | String.PadEnd(width: 60000) = k [] | Var(all) Repeat({ Maybe({ k | ToInt } {Push(all) 0} error: true silent: true) } forever: true)"#,
+    ),
+    (
+      "a text doubled, caught",
+      r#""aaaaaaaa" | Var(s) Maybe({ Repeat({ [s s] | String.Join | Update(s) } times: 50) } silent: true)"#,
+    ),
+    (
+      "a text doubled, each time caught",
+      r#""aaaaaaaa" | Var(s) Repeat({ Maybe({ [s s] | String.Join | Update(s) } {"b"} error: true silent: true) } times: 50)"#,
+    ),
     // Shards nobody looked at yet, or that cannot be counted: refused, not
     // run.
     ("Log", r#""x" | Log"#),
-    ("Maybe", "Maybe({1} silent: true)"),
+    ("Maybe", "Maybe({1})"),
     ("Remove", "[1 2] | Var(s) Remove(s {Is(1)})"),
     ("Date.Parse", r#""2026-12-29" | Date.Parse"#),
   ] {
@@ -278,6 +302,7 @@ fn main_of(body: &str) -> String {
 #[cfg_attr(miri, ignore = "millions of instructions")]
 fn greedy_programs_end_within_their_bound() {
   let (units, bytes) = (1_000_000, 64 << 10);
+  let types = Type::registered();
   let mut worst = (0.0, "");
   for (name, body) in greedy() {
     let refused = matches!(name, "Log" | "Maybe" | "Remove" | "Date.Parse");
@@ -319,6 +344,9 @@ fn greedy_programs_end_within_their_bound() {
       }
     }
   }
+  // Failures that name the type of what they got, thousands of them caught,
+  // each of another table: none is kept.
+  assert!(Type::registered() < types + 1000, "types were made");
   println!("the most for a unit: {:.2} bytes, {}", worst.0, worst.1);
 }
 
@@ -409,6 +437,18 @@ fn an_operation_is_paid_for_by_its_size() {
       text,
       "k | String.Replace(\"b\" \"cc\")",
       1.0,
+    ),
+    (
+      "a failure that is a text",
+      text,
+      "Maybe({k | Fail} silent: true)",
+      1.0,
+    ),
+    (
+      "a failure's text used",
+      text,
+      "Maybe({k | Fail} {Pass} error: true silent: true)",
+      2.0,
     ),
     ("a text as json", text, "k | ToJson", 1.0),
     ("json read", text, "[k] | ToJson | FromJson", 2.0),
@@ -653,11 +693,59 @@ fn nothing_catches_a_limit() {
       let cancelled = matches!(outcome, Outcome::Failed(otter_core::Error::Cancelled));
       assert!(cancelled, "{way}: {outcome:?}");
     }
-    // Neither may run under a value limit at all.
-    let budget = fuel(1000).limit_values(1000);
-    let outcome = run(&mut mesh, &wire, &budget);
-    assert_eq!(limit(&outcome), Some("uncounted-shard"), "{way}");
-    assert_eq!(budget.fuel_used(), 0, "{way}");
+    if way.contains("Catches") || !way.contains("silent") {
+      // These may not run under a value limit at all.
+      let budget = fuel(1000).limit_values(1000);
+      let outcome = run(&mut mesh, &wire, &budget);
+      assert_eq!(limit(&outcome), Some("uncounted-shard"), "{way}");
+      assert_eq!(budget.fuel_used(), 0, "{way}");
+      continue;
+    }
+    // The same with a value limit on.
+    for units in (1..200).chain([10_000]) {
+      let budget = fuel(units).limit_values(1000);
+      let outcome = run(&mut mesh, &wire, &budget);
+      assert_eq!(limit(&outcome), Some("out-of-fuel"), "{way}, {units}");
+      assert!(budget.fuel_used() > units, "{way}: not out of fuel");
+    }
+    let budget = Budget {
+      deadline: Some(std::time::Instant::now()),
+      ..Default::default()
+    };
+    let outcome = run(&mut mesh, &wire, &budget.start().limit_values(1000));
+    let cancelled = matches!(outcome, Outcome::Failed(otter_core::Error::Cancelled));
+    assert!(cancelled, "{way}: {outcome:?}");
+    let (mut mesh, wire) = compiled(&caught, 64).unwrap();
+    let outcome = run(&mut mesh, &wire, &fuel(10_000).limit_values(1000));
+    assert!(
+      matches!(outcome, Outcome::Completed(_)),
+      "{way}: {outcome:?}"
+    );
+    // Nor is a value over the limit, made, grown, compared or printed: and the
+    // run is over there, whatever the fuel left.
+    for large in [
+      "\"a\" | String.PadEnd(width: 1001)",
+      "\"a\" | String.PadEnd(width: 600) = t [t t] | String.Join",
+      "\"a\" | String.PadEnd(width: 600) = t t | Var(u) t | AppendTo(u)",
+      "[] | Var(s) Repeat({ 1 | Push(s) } times: 32)",
+      "\"a\" | String.PadEnd(width: 600) = t [t t] = u u | Is(u)",
+      "\"a\" | String.PadEnd(width: 600) = t [t t] | ToJson",
+      "none | ToAny | Var(v) Repeat({ [v] | ToAny | Update(v) } times: 70)",
+    ] {
+      let program = program(way, large);
+      let (mut mesh, wire) = compiled(&program, 64).unwrap_or_else(|e| panic!("{large}: {e}"));
+      for flat in [true, false] {
+        mesh.set_flat_calls(flat);
+        let budget = fuel(1_000_000).limit_values(1000);
+        let outcome = run(&mut mesh, &wire, &budget);
+        assert_eq!(
+          limit(&outcome),
+          Some("value-limit"),
+          "{way}: {large}: {outcome:?}"
+        );
+        assert!(budget.fuel_used() < 10_000, "{way}: {large} went on");
+      }
+    }
   }
 }
 

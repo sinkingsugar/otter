@@ -581,9 +581,13 @@ fn out_of_fuel(fuel: u64) -> Error {
 /// An instance that may not run under a value limit, since it reaches `shard`.
 #[cold]
 pub(crate) fn uncounted(shard: &str) -> Error {
+  let why = match shard {
+    "Maybe" => "it logs the error it catches, unless `silent: true`",
+    _ => "it is not known to count what it allocates",
+  };
   stop(
     "uncounted-shard",
-    format!("{shard} may not run under a value limit: it is not known to count what it allocates"),
+    format!("{shard} may not run under a value limit: {why}"),
   )
 }
 
@@ -859,15 +863,18 @@ pub fn eligible(ty: &ShardType) -> bool {
 /// value to give, keep state, wait, or read the clock), or did not have them
 /// before they counted.
 ///
-/// Not here, so refused: `Log` and `Msg` (the host's log grows), `Maybe` (what
-/// it makes of an error is not counted), `Spawn` and what goes with it,
-/// `Remove`, the dates, and every shard of another crate.
+/// Not here, so refused: `Log` and `Msg` (the host's log grows), `Spawn` and
+/// what goes with it, `Remove`, the dates, and every shard of another crate.
+/// `Maybe` is refused unless it is `silent`, for its log (`does_not_count`).
 static COUNTED: &[(&ShardType, u32)] = {
   use crate::shards::{text, values, *};
   &[
     // Constant work.
     (&KEEP, 1),
     (&ONCE, 1),
+    // The messages of failures are of a fixed size, but for `Fail`'s, which
+    // it charges; making one a value is charged.
+    (&MAYBE, 1),
     (&RETURN, 1),
     (&PAUSE, 1),
     (&values::STOP, 1),
@@ -1010,9 +1017,8 @@ mod tests {
     for (ty, _) in COUNTED {
       assert!(!eligible(ty) && counted_at_run_time(ty), "{}", ty.name());
     }
-    for ty in [&crate::shards::MAYBE, &crate::shards::values::LOG] {
-      assert!(!eligible(ty) && !counted_at_run_time(ty), "{}", ty.name());
-    }
+    let log = &crate::shards::values::LOG;
+    assert!(!eligible(log) && !counted_at_run_time(log));
     assert!(!eligible(&crate::shards::KEEP));
     assert!(!eligible(&crate::shards::values::LOG));
     assert!(eligible(&crate::shards::CONST));

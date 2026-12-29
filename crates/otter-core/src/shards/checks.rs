@@ -6,7 +6,8 @@
 
 use super::leaf::{LeafShard, leaf_type};
 use super::values::{
-  Narrowing, Pure, PureOp, comparable, expect_type, fail, one_of, pure_desc, shown, values_equal,
+  Narrowing, Pure, PureOp, comparable, expect_type, fail, one_of, pure_desc, shown, type_shown,
+  values_equal,
 };
 use super::*;
 use crate::compose_time::Meter;
@@ -237,7 +238,7 @@ impl<K: SeqKind> Narrowing for ExpectSeqOf<K> {
     let Some(items) = input.as_seq() else {
       return fail(
         K::NAME,
-        &format!("expected a sequence, got {}", input.type_of()),
+        &format!("expected a sequence, got {}", type_shown(input)),
       );
     };
     let element = K::ELEMENT.to_type();
@@ -250,7 +251,7 @@ impl<K: SeqKind> Narrowing for ExpectSeqOf<K> {
         K::NAME,
         &format!(
           "element {i} is {}, not {}",
-          item.type_of(),
+          type_shown(item),
           K::ELEMENT.name()
         ),
       ),
