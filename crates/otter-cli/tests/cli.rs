@@ -273,6 +273,22 @@ fn tool_prints_its_definition_and_runs_with_json_arguments() {
   assert_eq!(code, 2);
   assert!(err.contains("invalid JSON"), "{err}");
 
+  // A function that calls itself, on the call's own mesh.
+  let sum = script(
+    "sum.otr",
+    r#"@fn(Sum input: Int output: Int params: {} { = n
+  n | If({IsLessEqual(0)} {0} {n | Math.Subtract(1) | Sum | Math.Add(n)})
+})
+@fn(Go input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.input = args
+  args.n | ExpectInt(default: 1) | Sum | ToString
+})
+{definition: {name: "sum"} use: "Go"}
+"#,
+  );
+  let (code, out, err) = otter(&["tool", &sum, r#"{"n": 4}"#]);
+  assert_eq!((code, out.as_str()), (0, "10\n"), "{err}");
+
   // A script that is not a tool is reported at load, with its location.
   let bad = script("not-a-tool.shs", "\"a\" | Add(1)\n");
   let (code, _, err) = otter(&["tool", &bad]);

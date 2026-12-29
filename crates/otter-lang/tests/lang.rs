@@ -5139,6 +5139,41 @@ mod tools {
     )
   }
 
+  /// A call runs on a fresh mesh, which has to know the bodies recursive
+  /// calls look up.
+  #[test]
+  fn a_recursive_function_runs_in_a_tool() {
+    let tool = |functions: &str, call: &str| {
+      load(&format!(
+        "{functions}\n@fn(T input: {{input: {{}} env: {{}} working-dir: String}} output: String params: {{}} {{ {call} | ToString }})\n{{definition: {{name: \"t\"}} use: \"T\"}}"
+      ))
+      .unwrap()
+    };
+    let none = ToolInput::from_json("{}").unwrap();
+    let down = tool(
+      "@fn(Down input: Int output: Int params: {} { If({IsMore(0)} { Math.Subtract(1) | Down } { 7 }) })",
+      "3 | Down",
+    );
+    let mutual = tool(
+      "@fn(Even input: Int output: Bool params: {} { = n  n | If({Is(0)} {true} {n | Math.Subtract(1) | Odd}) })
+@fn(Odd input: Int output: Bool params: {} { = n  n | If({Is(0)} {false} {n | Math.Subtract(1) | Even}) })",
+      "9 | Even",
+    );
+    for _ in 0..2 {
+      assert_eq!(down.call(&none).unwrap().text, "7");
+      assert_eq!(mutual.call(&none).unwrap().text, "false");
+    }
+    // Without an end, the depth limit stops it.
+    let endless = tool(
+      "@fn(Deeper input: Int output: Int params: {} { Math.Add(1) | Deeper })",
+      "0 | Deeper",
+    );
+    match endless.call(&none) {
+      Err(ToolError::Failed { message, .. }) => assert!(message.contains("depth"), "{message}"),
+      other => panic!("{other:?}"),
+    }
+  }
+
   #[test]
   fn a_tool_describes_itself_and_runs_with_its_input() {
     let tool = load(ECHO).unwrap();

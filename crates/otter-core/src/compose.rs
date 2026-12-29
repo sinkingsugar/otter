@@ -755,8 +755,10 @@ pub struct CompiledWire {
   pub(crate) definition: Arc<WireDef>,
   pub(crate) restart_deps: Vec<Dep>,
   /// The function bodies this wire's call sites (and their callees) were
-  /// composed against, for reload admission.
-  pub(crate) functions: FunctionRegistry,
+  /// composed against: what a mesh resolves its recursive calls in, one
+  /// that did not compile it too (`Mesh::know_functions`), and for reload
+  /// admission.
+  pub(crate) functions: Arc<FunctionRegistry>,
   /// `Keep` slots: the locals that survive a root iteration (golden path
   /// §3.4); every other local starts the next iteration unset.
   pub keeps: Vec<crate::function::KeepSlot>,
@@ -3007,7 +3009,7 @@ impl ComposeCache {
       deps,
       definition: Arc::new(def.clone()),
       restart_deps,
-      functions,
+      functions: Arc::new(functions),
       keeps,
     });
     self.entries.entry(key).or_default().push(Entry {

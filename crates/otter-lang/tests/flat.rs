@@ -693,3 +693,85 @@ fn a_group_entered_before_a_reload_ends_as_it_began() {
   // The old `F` of 1, of 0 below it, and `P`: each calls the newest `Out`.
   assert_eq!(outcomes, [Var::Int(300), Var::Int(300)]);
 }
+
+/// A compiled wire runs on meshes that did not compile it, which learn the
+/// bodies its recursive calls look up when they spawn it: a fresh one for
+/// each run, several on several threads, one that knows another program's
+/// functions, and after a reload.
+#[test]
+fn a_wire_recurses_on_meshes_that_did_not_compile_it() {
+  let program = |by: i64| {
+    format!(
+      "@fn(Sum input: Int output: Int params: {{}} {{ = n
+  n | If({{IsLessEqual(0)}} {{{by}}} {{ n | Math.Subtract(1) | Sum | Math.Add(n) }}) }})
+@fn(Even input: Int output: Bool params: {{}} {{ = n
+  n | If({{Is(0)}} {{true}} {{n | Math.Subtract(1) | Odd}}) }})
+@fn(Odd input: Int output: Bool params: {{}} {{ = n
+  n | If({{Is(0)}} {{false}} {{n | Math.Subtract(1) | Even}}) }})
+@fn(Waits input: Int output: Int params: {{}} {{ = n
+  n | If({{IsLessEqual(0)}} {{Pause 0}} {{ n | Math.Subtract(1) | Waits | Math.Add(2) }}) }})
+@fn(Main input: None output: Any params: {{}} {{ 4 | Sum = a  7 | Even = b  3 | Waits = c  [a b c] }})"
+    )
+  };
+  let wanted = |by: i64| Var::seq(vec![Var::Int(10 + by), Var::Bool(false), Var::Int(6)]);
+  let mut home = mesh(&program(0), 64);
+  let wire = home.compile("main", otter_core::Type::none()).unwrap();
+  let run = |mesh: &mut Mesh, wire: &Arc<CompiledWire>| {
+    let id = mesh.spawn(wire, Var::None).unwrap();
+    assert_eq!(mesh.run(4), 1);
+    completed(mesh, id)
+  };
+  for flat in [true, false] {
+    let mut fresh = mesh(&program(0), 64);
+    fresh.set_flat_calls(flat);
+    for _ in 0..2 {
+      assert_eq!(run(&mut fresh, &wire), wanted(0), "flat: {flat}");
+    }
+    assert_eq!(fresh.flat_calls().0 > 0, flat);
+  }
+  // A mesh that knows more than the wire brings.
+  let mut other = mesh(
+    &format!(
+      "{}\n@fn(Down input: Int output: Int params: {{}} {{ = n
+  n | If({{IsLessEqual(0)}} {{5}} {{ n | Math.Subtract(1) | Down }}) }})",
+      program(0)
+    ),
+    64,
+  );
+  other.add_wire(WireDef {
+    name: "down".into(),
+    looped: false,
+    flow: vec![ShardDef::call("Down", vec![])],
+  });
+  let down = other.compile("down", otter_core::Type::int()).unwrap();
+  let waiting = other.spawn(&down, Var::Int(3)).unwrap();
+  let id = other.spawn(&wire, Var::None).unwrap();
+  other.run(4);
+  assert_eq!(completed(&mut other, waiting), Var::Int(5));
+  assert_eq!(completed(&mut other, id), wanted(0));
+  // On threads of their own; a wasm host has none.
+  if !cfg!(target_family = "wasm") {
+    std::thread::scope(|scope| {
+      for _ in 0..4 {
+        scope.spawn(|| {
+          for _ in 0..if cfg!(miri) { 1 } else { 20 } {
+            assert_eq!(run(&mut mesh(&program(0), 64), &wire), wanted(0));
+          }
+        });
+      }
+    });
+  }
+  // A mesh whose functions were edited refuses the old wire and runs the new,
+  // also when that was compiled elsewhere.
+  let mut edited = mesh(&program(0), 64);
+  assert_eq!(run(&mut edited, &wire), wanted(0));
+  let mid = edited.spawn(&wire, Var::None).unwrap();
+  edited.tick();
+  reload(&mut edited, &program(100));
+  assert!(edited.spawn(&wire, Var::None).is_err());
+  let mut elsewhere = mesh(&program(100), 64);
+  let new = elsewhere.compile("main", otter_core::Type::none()).unwrap();
+  assert_eq!(run(&mut edited, &new), wanted(100));
+  // What was under way ends as it began.
+  assert_eq!(completed(&mut edited, mid), wanted(0));
+}

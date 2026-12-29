@@ -303,7 +303,7 @@ fn pipeline(
       flow: Vec::new(),
     }),
     restart_deps: Vec::new(),
-    functions,
+    functions: std::sync::Arc::new(functions),
     keeps,
   });
   Ok((wire, deps))
@@ -329,7 +329,7 @@ fn run(wire: Arc<CompiledWire>, meter: &Meter) -> Result<Var> {
   let instance = crate::InstanceId::MAX;
   let mut ictx = InstanceCtx { instance };
   let mut locals = wire.fresh_locals();
-  let table = Arc::new(wire.functions.clone());
+  let table = wire.functions.clone();
   let mut engine = Engine::instantiate(wire, &mut ictx).map_err(|e| failure(e.to_string()))?;
   let mut revisions = crate::reload::Revisions::default();
   revisions.flat.set_table(table.clone());
