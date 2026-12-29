@@ -97,6 +97,47 @@ impl Stack {
     self.slots.cast()
   }
 
+  /// The bytes the stack takes with `slots` and `activations`.
+  fn bytes(slots: usize, activations: usize) -> usize {
+    slots * size_of::<Var>() + activations * size_of::<Activation>()
+  }
+
+  pub(crate) fn size(&self) -> usize {
+    Stack::bytes(self.slots.len(), self.activations.len())
+  }
+
+  /// What it will take once `start` has made room for `reach` slots.
+  pub(crate) fn started(&self, reach: usize) -> usize {
+    let slots = match reach > self.slots.len() {
+      true => reach.max(2 * FIRST_SLOTS),
+      false => self.slots.len(),
+    };
+    Stack::bytes(slots, self.activations.len())
+  }
+
+  /// And once `grow` has.
+  ///
+  /// # Safety
+  /// As `grow`.
+  pub(crate) unsafe fn grown(&self, sp: *mut Activation, base: *mut Var, reach: usize) -> usize {
+    // SAFETY: the caller's.
+    let (used, offset) = unsafe {
+      (
+        sp.offset_from(self.first()) as usize,
+        base.offset_from(self.slots.cast::<Var>()) as usize,
+      )
+    };
+    let activations = match used == self.activations.len() {
+      true => 2 * used,
+      false => self.activations.len(),
+    };
+    let slots = match offset + reach > self.slots.len() {
+      true => (offset + reach).max(2 * self.slots.len()),
+      false => self.slots.len(),
+    };
+    Stack::bytes(slots, activations)
+  }
+
   /// Lets the run use every activation there is, within the limit: the
   /// outermost takes the first.
   fn allow(&mut self) {

@@ -380,6 +380,17 @@ impl Type {
   /// `value.type_of()`). An empty sequence fits every sequence type. A
   /// sequence or table held in several places is checked once per type.
   pub fn admits(self, value: &Var) -> bool {
+    // Most often a number asked of its own type, with nothing to look up.
+    let own = match value {
+      Var::Int(_) => Type::int(),
+      Var::Float(_) => Type::float(),
+      Var::Bool(_) => Type::bool(),
+      Var::String(_) => Type::string(),
+      _ => Type::never(),
+    };
+    if self == own && own != Type::never() {
+      return true;
+    }
     Admits::default().check(self, value)
   }
 

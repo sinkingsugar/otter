@@ -20,24 +20,78 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::compose_time::{Meter, TRAVERSAL_BYTES};
 use crate::var::{Table, Var};
+
+/// What a text, a sequence or a table takes beside what is in it.
+const STORAGE: usize = 5 * size_of::<usize>();
 
 /// The deepest nesting of arrays and objects [`parse`] accepts.
 pub const MAX_DEPTH: usize = if cfg!(target_os = "espidf") { 32 } else { 128 };
 
 /// Parses JSON text into a value. The error names the byte offset.
 pub fn parse(text: &str) -> Result<Var, String> {
-  let mut p = Parser {
-    bytes: text.as_bytes(),
-    at: 0,
-  };
-  p.space();
-  let value = p.value(0)?;
-  p.space();
-  if p.at != p.bytes.len() {
-    return Err(p.error("unexpected text after the value"));
+  Parser::new(text, None).whole()
+}
+
+/// `parse` in a run that limits values: what the text says is charged, value
+/// by value, before it is made. `Err` when a limit is reached, `Ok(Err)` when
+/// the text is no JSON.
+pub(crate) fn parse_metered(text: &str, meter: &Meter) -> crate::Result<Result<Var, String>> {
+  meter.read(text.len())?;
+  let mut parser = Parser::new(text, Some(meter));
+  let value = parser.whole();
+  match parser.stopped {
+    Some(err) => Err(err),
+    None => Ok(value),
   }
-  Ok(value)
+}
+
+/// How many bytes `value` takes written with `indent` (0: compact), at least;
+/// `None` past `cap`, found in at most as many steps, or when it nests too
+/// deeply to be written.
+pub(crate) fn size(value: &Var, indent: usize, cap: usize) -> Option<usize> {
+  fn text(s: &str) -> usize {
+    let escaped = |b: u8| match b {
+      b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
+      0..0x20 => 5,
+      _ => 0,
+    };
+    2 + s.len() + s.bytes().map(escaped).sum::<usize>()
+  }
+  /// Adds to `size`; `false` past `cap`.
+  fn add(value: &Var, indent: usize, depth: usize, cap: usize, size: &mut usize) -> bool {
+    // Of each element, and of the closing bracket: the comma and the line.
+    let line = |depth: usize| 1 + usize::from(indent > 0) + indent * depth;
+    *size += match value {
+      Var::None | Var::Bool(_) => 5,
+      Var::Int(_) => 20,
+      Var::Float(_) => 32,
+      Var::Float2(_) => 2 + 2 * 33,
+      Var::Float3(_) => 2 + 3 * 33,
+      Var::Float4(_) => 2 + 4 * 33,
+      Var::String(s) => text(s),
+      // It fails there.
+      Var::Bytes(_) | Var::Object(_) => 0,
+      Var::Seq(_) | Var::Table(_) => 1 + line(depth),
+    };
+    if *size > cap || depth > MAX_DEPTH {
+      return false;
+    }
+    match value {
+      Var::Seq(items) => items.iter().all(|item| {
+        *size += line(depth + 1);
+        add(item, indent, depth + 1, cap, size)
+      }),
+      Var::Table(table) => table.iter().all(|(key, item)| {
+        *size += line(depth + 1) + text(key) + 2;
+        *size <= cap && add(item, indent, depth + 1, cap, size)
+      }),
+      _ => true,
+    }
+  }
+  let mut size = 0;
+  add(value, indent, 0, cap, &mut size).then_some(size)
 }
 
 /// Writes a value as compact JSON.
@@ -57,9 +111,45 @@ pub fn write_pretty(value: &Var, indent: usize) -> Result<String, String> {
 struct Parser<'a> {
   bytes: &'a [u8],
   at: usize,
+  /// Counts what is made.
+  meter: Option<&'a Meter>,
+  /// The limit that ended it.
+  stopped: Option<crate::Error>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+  fn new(text: &'a str, meter: Option<&'a Meter>) -> Parser<'a> {
+    Parser {
+      bytes: text.as_bytes(),
+      at: 0,
+      meter,
+      stopped: None,
+    }
+  }
+
+  fn whole(&mut self) -> Result<Var, String> {
+    self.space();
+    let value = self.value(0)?;
+    self.space();
+    if self.at != self.bytes.len() {
+      return Err(self.error("unexpected text after the value"));
+    }
+    Ok(value)
+  }
+
+  /// Something of `whole` bytes is made, or grows by `added` to that.
+  #[inline]
+  fn makes(&mut self, whole: usize, added: usize) -> Result<(), String> {
+    let Some(meter) = self.meter else {
+      return Ok(());
+    };
+    let paid = meter.grow(whole, added, false);
+    paid.map_err(|err| {
+      self.stopped = Some(err);
+      String::new()
+    })
+  }
+
   fn error(&self, what: &str) -> String {
     format!("invalid JSON at byte {}: {what}", self.at)
   }
@@ -85,12 +175,18 @@ impl Parser<'_> {
       Some(b'n') => self.literal("null", Var::None),
       Some(b't') => self.literal("true", Var::Bool(true)),
       Some(b'f') => self.literal("false", Var::Bool(false)),
-      Some(b'"') => Ok(Var::from_string(Arc::from(self.string()?))),
+      Some(b'"') => {
+        let text = self.string()?;
+        let bytes = text.len() + STORAGE;
+        self.makes(bytes, bytes)?;
+        Ok(Var::from_string(Arc::from(text)))
+      }
       Some(b'[') => {
         if depth >= MAX_DEPTH {
           return Err(self.error("nested too deeply"));
         }
         self.at += 1;
+        self.makes(0, STORAGE)?;
         let mut items = Vec::new();
         self.space();
         if self.bytes.get(self.at) == Some(&b']') {
@@ -99,7 +195,9 @@ impl Parser<'_> {
         }
         loop {
           self.space();
-          items.push(self.value(depth + 1)?);
+          let item = self.value(depth + 1)?;
+          self.makes((items.len() + 1) * size_of::<Var>(), size_of::<Var>())?;
+          items.push(item);
           self.space();
           match self.bytes.get(self.at) {
             Some(b',') => self.at += 1,
@@ -116,6 +214,7 @@ impl Parser<'_> {
           return Err(self.error("nested too deeply"));
         }
         self.at += 1;
+        self.makes(0, STORAGE)?;
         let mut table = Table::builder();
         self.space();
         if self.bytes.get(self.at) == Some(&b'}') {
@@ -135,6 +234,13 @@ impl Parser<'_> {
           self.at += 1;
           self.space();
           let value = self.value(depth + 1)?;
+          if self.meter.is_some() {
+            const ENTRY: usize = size_of::<(Arc<str>, Var)>();
+            // It goes in its place, and those after it move.
+            let moved = table.after(&key) * ENTRY / TRAVERSAL_BYTES;
+            let added = ENTRY + STORAGE + key.len() + moved;
+            self.makes((table.len() + 1) * ENTRY, added)?;
+          }
           table.insert(key, value);
           self.space();
           match self.bytes.get(self.at) {

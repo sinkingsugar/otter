@@ -39,11 +39,16 @@ impl<T> Default for Arena<T> {
 const FIRST: NonZeroU32 = NonZeroU32::MIN;
 
 impl<T: Generational> Arena<T> {
-  /// Reserve a known subtree without a transient doubling allocation.
+  /// Reserve a known subtree without a transient doubling allocation. Past a
+  /// few frames it grows by half at least: a run that enters one new call
+  /// site after another would copy every frame at each.
   pub fn reserve(&mut self, additional: usize) {
-    self
-      .slots
-      .reserve_exact(additional.saturating_sub(self.free.len()));
+    let mut needed = additional.saturating_sub(self.free.len());
+    let len = self.slots.len();
+    if len >= 64 && self.slots.capacity() - len < needed {
+      needed = needed.max(len / 2);
+    }
+    self.slots.reserve_exact(needed);
   }
 
   pub fn insert(&mut self, mut value: T) -> Handle {

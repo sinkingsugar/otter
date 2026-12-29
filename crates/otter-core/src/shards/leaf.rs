@@ -299,6 +299,9 @@ impl LeafShard for Get {
         accept,
       } => {
         let value = ctx.get(*binding);
+        if let Some(meter) = ctx.meter() {
+          meter_default(meter, &value, key.as_ref().map(|key| key.get(ctx)))?;
+        }
         let value = match key {
           None => Some(value),
           Some(key) => match (&value, &key.get(ctx)) {
@@ -313,6 +316,24 @@ impl LeafShard for Get {
       }
     }
   }
+}
+
+/// What a `Get` with a default reads: the key, and the value, all of which its
+/// type may have to look at.
+#[cold]
+fn meter_default(meter: &crate::compose_time::Meter, value: &Var, key: Option<Var>) -> Result<()> {
+  if !meter.sizes() {
+    return Ok(());
+  }
+  let value = match (value, &key) {
+    (value, None) => Some(value),
+    (Var::Table(table), Some(Var::String(k))) => {
+      meter.read(k.len())?;
+      table.get(k)
+    }
+    _ => None,
+  };
+  value.map_or(Ok(()), |value| meter.traverse(value).map(|_| ()))
 }
 
 /// Increments an Int variable and outputs the new value.

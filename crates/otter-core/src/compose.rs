@@ -1956,14 +1956,15 @@ impl ComposeCtx<'_> {
       });
       let node_input = self.input;
       let named = self.cache.named.len();
+      // A call is the body it reaches (included by `compose_call`).
+      let excluded = def.function.is_none() && !crate::compose_time::eligible(def.ty);
       let parent_analysis = std::mem::replace(
         &mut self.analysis,
         Analysis {
           effects: def.ty.desc.effects,
           lifetime: def.ty.desc.lifetime,
-          // A call is the body it reaches (included by `compose_call`).
-          not_compose_time: (def.function.is_none() && !crate::compose_time::eligible(def.ty))
-            .then(|| def.ty.name()),
+          not_compose_time: excluded.then(|| def.ty.name()),
+          uncounted: excluded && !crate::compose_time::counted_at_run_time(def.ty),
           ..Analysis::default()
         },
       );
@@ -3272,6 +3273,7 @@ impl ComposeCache {
         mutates: group.analysis.mutates.clone(),
         occurrences: Default::default(),
         not_compose_time: group.analysis.not_compose_time,
+        uncounted: group.analysis.uncounted,
         // The group's own body locates its accesses.
         mesh_at: None,
       },

@@ -91,8 +91,9 @@ struct Vm<'a> {
   /// What the meter counts when `rest` and the line's tail are used up.
   portion: i64,
   meter: Option<&'a Meter>,
-  /// The meter of a compose-time evaluation: it also counts what is made,
-  /// compared and printed by size (`Meter::allocate`, `traverse`, `nest`).
+  /// The meter limits values: it also counts what is made, compared and
+  /// printed by size (`Meter::allocate`, `traverse`, `nest`). `code::audit`
+  /// says which instructions then have to count.
   sized: bool,
   engine: Option<&'a EngineCalls>,
   stack: Option<Box<Stack>>,
@@ -181,7 +182,8 @@ pub(crate) fn run(
     rest: 0,
     portion: 0,
     meter,
-    sized: meter.is_some_and(|m| !m.at_run_time()),
+    // `limited` says.
+    sized: false,
     engine,
     stack: None,
     stopped: None,
@@ -244,6 +246,7 @@ impl Vm<'_> {
     // SAFETY: Running, which the caller has.
     unsafe {
       let (used, stop) = meter.portion();
+      self.sized = meter.sizes();
       self.portion = stop as i64;
       self.rest = stop as i64 - used as i64 - i64::from(self.at().tail);
       let mut careful = false;
@@ -479,6 +482,8 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
     }
     #[cfg(any(debug_assertions, feature = "output-checks"))]
     let mut last: *const Ins = std::ptr::null();
+    #[cfg(any(debug_assertions, feature = "output-checks"))]
+    let mut owed = false;
     'run: loop {
       #[cfg(any(debug_assertions, feature = "output-checks"))]
       {
@@ -490,6 +495,10 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
           }
         }
         last = pc;
+        if METERED && vm.sized {
+          assert!(!owed, "done without counting before {:?}", (*pc).code);
+          owed = owes(vm, &*pc, base);
+        }
       }
       let mut ins = &*pc;
       if CAREFUL {
@@ -981,7 +990,7 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
               let to = slot!(ins.a);
               let (from, key) = (place!(ins.b), place!(ins.c));
               let (Var::Seq(items), Var::Int(i)) = (&*from, &*key) else {
-                if take_key_into(to, from, key) {
+                if !(METERED && vm.sized && counts_key(key)) && take_key_into(to, from, key) {
                   next!()
                 }
                 break 'slow;
@@ -1010,7 +1019,12 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
                 std::ptr::write(slot!(ins.a), entry);
                 next!()
               }
-              if !take_lent_into(vm, ins, base) {
+              if METERED
+                && vm.sized
+                && ins.code == Code::TakeLent
+                && counts_key(place!(ins.c))
+                || !take_lent_into(vm, ins, base)
+              {
                 break 'slow;
               }
               next!()
@@ -1227,6 +1241,10 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
         return exit;
       }
       (pc, base, sp) = (vm.pc, vm.base, vm.sp);
+      #[cfg(any(debug_assertions, feature = "output-checks"))]
+      {
+        owed = false;
+      }
       // Nothing reads it before the next is made (`in_full`); said, so that
       // it takes no register across the call.
       made = 0;
@@ -1412,6 +1430,13 @@ unsafe fn take_key_into(to: *mut Var, from: *const Var, key: *const Var) -> bool
     assign(&mut *to, entry);
     true
   }
+}
+
+/// Whether looking `key` up costs something by its size (`Meter::read`).
+#[inline(always)]
+unsafe fn counts_key(key: *const Var) -> bool {
+  // SAFETY: a Place, only read.
+  matches!(unsafe { &*key }, Var::String(k) if k.len() >= crate::compose_time::TRAVERSAL_BYTES)
 }
 
 /// `Code::SetSlot` and `Code::SetKey` without a meter; `false` when `to`
@@ -1922,6 +1947,26 @@ unsafe fn affordable(vm: &mut Vm<'_>) -> bool {
   false
 }
 
+/// Whether the instruction has to count on a meter that limits values, so
+/// that the loop may not do it (`code::audit`).
+#[cfg(any(debug_assertions, feature = "output-checks"))]
+unsafe fn owes(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> bool {
+  // SAFETY: Places, only read, and only of instructions that read them.
+  unsafe {
+    let plain = |r: Ref| (*vm.place(base, r)).is_plain();
+    match code::audit(ins.code) {
+      code::Audit::Fixed => false,
+      code::Audit::CountsKey => counts_key(vm.place(base, ins.c)),
+      code::Audit::Counts => match ins.code {
+        Code::JumpEqual | Code::Assert => !(plain(ins.a) && plain(ins.b)),
+        Code::Equal => !(plain(ins.b) && plain(ins.c)),
+        Code::ToInt | Code::ToFloat | Code::Count | Code::Expect => !plain(ins.b),
+        _ => true,
+      },
+    }
+  }
+}
+
 /// The value an instruction wrote, against the type compose gave it.
 #[cfg(any(debug_assertions, feature = "output-checks"))]
 unsafe fn check(vm: &Vm<'_>, ins: &Ins) -> Result<()> {
@@ -2177,6 +2222,16 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         tri!(Err(Error::Activation("Inc: integer overflow".into())))
       }
       Code::TakeLent | Code::TakeSlotLent => {
+        let mut next = next;
+        if let Some(meter) = vm.meter
+          && code == Code::TakeLent
+        {
+          let key = || meter.key(&*vm.place(base, ins.c));
+          next.rest = count!(metered(vm, meter, key)).1;
+          if take_lent_into(vm, ins, base) {
+            return next;
+          }
+        }
         // A number of a vector, or a failure.
         let from = vm.place(base, ins.b);
         let taken = if code == Code::TakeLent {
@@ -2185,11 +2240,17 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           tri!(data::take_slot(&*from, ins.c as usize))
         };
         take_lent(to(ins.a), &raw const taken, from, ins.x & !LENDS);
+        return next;
       }
       Code::Take => {
         let (value, key) = (&*vm.place(base, ins.b), &*vm.place(base, ins.c));
+        let mut next = next;
+        if let Some(meter) = vm.meter {
+          next.rest = count!(metered(vm, meter, || meter.key(key))).1;
+        }
         let taken = tri!(data::take_value(value, key));
         assign(&mut *to(ins.a), taken);
+        return next;
       }
       Code::TakeSlot => {
         let taken = tri!(data::take_slot(&*vm.place(base, ins.b), ins.c as usize));
@@ -2322,7 +2383,13 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           assign(&mut *to(ins.a), value);
           return next;
         };
-        let (value, rest) = count!(metered(vm, meter, || general(vm, ins, base)));
+        let (value, rest) = count!(metered(vm, meter, || {
+          if let Op::TakePath(keys) = &vm.instruction().op {
+            let mut keys = keys.as_seq().unwrap_or(&[]).iter();
+            keys.try_for_each(|key| meter.key(key))?;
+          }
+          general(vm, ins, base)
+        }));
         end_loan(vm.place(base, ins.b), ins);
         assign(&mut *to(ins.a), value);
         return Step { pc: next.pc, rest };
@@ -2331,6 +2398,14 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         // The activation or its slots do not fit: more room, then again.
         let header = &*pc.byte_offset(ins.b as i32 as isize).sub(1);
         let reach = (ins.a + header.a) as usize / size_of::<Var>();
+        let mut rest = rest;
+        if let Some(meter) = vm.meter
+          && vm.sized
+        {
+          let stack = vm.stack.as_ref().expect("a call runs on the stack");
+          let bytes = stack.grown(vm.sp, base, reach);
+          rest = count!(metered(vm, meter, || meter.flat_stack(bytes))).1;
+        }
         let stack = vm.stack.as_mut().expect("a call runs on the stack");
         let (sp, moved) = match stack.grow(vm.sp, base, reach) {
           Ok(room) => room,
@@ -2440,6 +2515,10 @@ unsafe fn general(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> Result<Var> {
             _ => size_of::<Var>(),
           };
           meter.allocate(items.len() * each)?;
+          if let (Var::Table(table), true) = (slot(source), vm.sized) {
+            // Its keys are compared as the new one is made.
+            meter.read(table.keys().map(str::len).sum())?;
+          }
         }
         iterate::rebuild(slot(source), value, *filter)
       }
@@ -2493,8 +2572,29 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
     }
     // A compose-time evaluation records how deep it went.
     let watched = vm.meter.is_some_and(|m| !m.at_run_time());
+    let mut rest = rest;
     if let Some(meter) = vm.meter {
       meter.note_depth(depth + 1);
+      if vm.sized {
+        // What it pays for the stack is not to depend on earlier runs.
+        let fresh = !meter.used_flat_stack();
+        let stack = vm.stack.get_or_insert_with(|| {
+          let stack = engine.flat().take_stack();
+          if fresh { Box::default() } else { stack }
+        });
+        if fresh {
+          meter.starts_flat_stack(stack.size());
+        }
+        let bytes = stack.started(body.reach);
+        match metered(vm, meter, || meter.flat_stack(bytes)) {
+          Ok((_, left)) => rest = left,
+          Err((err, more)) => {
+            vm.rest -= more as i64;
+            vm.error = Some(err);
+            return FAILED;
+          }
+        }
+      }
     }
     let frames = vm.frames(base);
     let stack = vm.stack.get_or_insert_with(|| engine.flat().take_stack());
@@ -2564,9 +2664,13 @@ unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> i64 {
       // its own.
       copy(&*from)
     };
+    let mut owed = i64::from(call.fuel);
     if ins.x & RELEASES != 0 {
       let lists = &(&*vm.program).lists;
       let at = ins.a as usize;
+      if let Some(meter) = vm.meter {
+        owed += meter.releases(lists[at] as usize) as i64;
+      }
       for slot in &lists[at + 1..][..lists[at] as usize] {
         assign(&mut *base.add(*slot as usize), Var::None);
       }
@@ -2587,7 +2691,7 @@ unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> i64 {
       vm.consts = (&*framed).consts.as_ptr();
     }
     vm.pc = caller.pc.add(2);
-    i64::from(call.fuel)
+    owed
   }
 }
 

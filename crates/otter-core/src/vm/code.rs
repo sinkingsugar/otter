@@ -704,6 +704,129 @@ fn chained(code: Code) -> Option<Code> {
   })
 }
 
+/// What an instruction owes a meter that limits values (docs/run-limits.md
+/// §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+  not(any(debug_assertions, feature = "output-checks")),
+  allow(
+    dead_code,
+    reason = "asked of every new instruction, read by the checks"
+  )
+)]
+pub(crate) enum Audit {
+  /// Nothing: what it allocates and reads is of a fixed size, or was paid for
+  /// when it was made.
+  Fixed,
+  /// Something, unless what it finds owns no storage: `vm::slow` charges it
+  /// before it is done, and the loop leaves it to that.
+  Counts,
+  /// The same, for looking up a long key.
+  CountsKey,
+}
+
+/// A new instruction is asked for here; builds with output checks see to it
+/// that the loop does not do one that counts (`vm::owes`).
+#[cfg_attr(
+  not(any(debug_assertions, feature = "output-checks")),
+  allow(dead_code, reason = "as `Audit`")
+)]
+pub(crate) fn audit(code: Code) -> Audit {
+  match code {
+    Code::CopySlot
+    | Code::AddInt
+    | Code::AddIntI
+    | Code::AddIntILoop
+    | Code::IncLoop
+    | Code::TakeSlot
+    | Code::AddIntICall
+    | Code::LessIntI
+    | Code::LessEqualIntI
+    | Code::MoreIntI
+    | Code::MoreEqualIntI
+    | Code::NotEqualIntI
+    | Code::LessInt
+    | Code::LessEqualInt
+    | Code::MoreInt
+    | Code::MoreEqualInt
+    | Code::EqualIntI
+    | Code::LoopBackInt
+    | Code::LoopBack
+    | Code::LessFloat
+    | Code::LessEqualFloat
+    | Code::MoreFloat
+    | Code::MoreEqualFloat
+    | Code::LessFloatK
+    | Code::LessEqualFloatK
+    | Code::MoreFloatK
+    | Code::MoreEqualFloatK
+    | Code::JumpCompare
+    | Code::JumpTrue
+    | Code::JumpFalse
+    | Code::Jump
+    | Code::LoopTest
+    | Code::LessIntIC
+    | Code::LessEqualIntIC
+    | Code::MoreIntIC
+    | Code::MoreEqualIntIC
+    | Code::EqualIntIC
+    | Code::NotEqualIntIC
+    | Code::AddIntC
+    | Code::AddIntIC
+    | Code::SubIntC
+    | Code::MulIntC
+    | Code::MulIntIC
+    | Code::ModIntIC
+    | Code::Inc
+    | Code::Copy
+    | Code::Assign
+    | Code::Move
+    | Code::Drop
+    | Code::Lend
+    | Code::Nop
+    | Code::SubInt
+    | Code::MulInt
+    | Code::MulIntI
+    | Code::ModIntI
+    | Code::AddFloat
+    | Code::AddFloatK
+    | Code::SubFloat
+    | Code::MulFloat
+    | Code::MulFloatK
+    | Code::DivFloat
+    | Code::AddFloat4
+    | Code::Arith
+    | Code::ArithRest
+    | Code::Compare
+    | Code::TakeSlotLent
+    | Code::Site
+    | Code::Body
+    | Code::End
+    | Code::Stop => Audit::Fixed,
+    // The stack is paid for where it grows (`Meter::flat_stack`), and many
+    // slots to release where they are (`Meter::releases`).
+    Code::Call | Code::CallOut | Code::Return | Code::ReturnAny => Audit::Fixed,
+    Code::Take | Code::TakeLent => Audit::CountsKey,
+    Code::SetSlot
+    | Code::SetKey
+    | Code::Push
+    | Code::Append
+    | Code::JumpEqual
+    | Code::Equal
+    | Code::Assert
+    | Code::ToInt
+    | Code::ToFloat
+    | Code::ToText
+    | Code::Count
+    | Code::Expect
+    | Code::Element
+    | Code::Leaf
+    | Code::Generic
+    | Code::Make
+    | Code::Text => Audit::Counts,
+  }
+}
+
 /// Nothing after it runs unless something jumps there.
 fn ends(code: Code) -> bool {
   matches!(

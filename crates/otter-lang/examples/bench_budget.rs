@@ -1,13 +1,14 @@
 //! Runs a `bench/external` program with and without a fuel budget that it
 //! does not reach (docs/runtime-recovery.md, R7): the program prints its
-//! own times. `bench_budget FILE [plain|budget]`.
+//! own times. `bench_budget FILE [plain|budget|values]`; `values` limits
+//! values too, to 1 GiB each (docs/run-limits.md §5).
 use otter_core::*;
 use otter_lang::{MemoryFiles, Program, Source};
 
 fn main() {
   let mut args = std::env::args().skip(1);
   let path = args.next().expect("a script");
-  let budget = args.next().as_deref() == Some("budget");
+  let limits = args.next().unwrap_or_default();
   let text = std::fs::read_to_string(&path).expect("readable");
   let catalog = Catalog::new(&[shards::CATALOG]).expect("catalog");
   let program = Program::load_with(
@@ -34,13 +35,16 @@ fn main() {
     .compile("bench-main", Type::none())
     .unwrap_or_else(|e| panic!("{e}"));
   let id = mesh.spawn(&wire, Var::None).expect("spawns");
-  let running = Budget {
+  let mut running = Budget {
     fuel: Some(1 << 60),
     ..Default::default()
   }
   .start();
+  if limits == "values" {
+    running = running.limit_values(1 << 30);
+  }
   while mesh.outcome(id).is_none() {
-    if budget {
+    if matches!(limits.as_str(), "budget" | "values") {
       mesh.tick_budgeted(&running);
     } else {
       mesh.tick();

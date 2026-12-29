@@ -702,6 +702,13 @@ impl Mesh {
         continue;
       }
       instance.waiting.wait = Wait::Ready;
+      if budget.limits_values()
+        && let Some(shard) = uncounted(instance, revisions, budget)
+      {
+        let err = crate::compose_time::uncounted(shard);
+        finish(instance, Outcome::Failed(err));
+        continue;
+      }
       step_with(
         instance,
         frame,
@@ -893,6 +900,32 @@ impl Drop for Mesh {
   fn drop(&mut self) {
     self.cancel_all();
   }
+}
+
+/// A shard the instance reaches, or an instruction it runs, that may not run
+/// under a value limit: in its wire, in the bodies its call sites enter now,
+/// and, after a reload, in those they are in still.
+#[cold]
+fn uncounted(
+  instance: &Instance,
+  revisions: &Revisions,
+  budget: &crate::compose_time::RunBudget,
+) -> Option<&'static str> {
+  use super::engine::uncounted_in;
+  let wire = &instance.wire;
+  let found = budget.uncounted(wire, revisions.revision, || {
+    let own = wire.functions.values();
+    let newer = |key| revisions.functions.get(key);
+    let newer = wire.functions.keys().filter_map(newer);
+    let mut bodies = own.chain(newer.flat_map(|body| body.functions.values().chain([body])));
+    uncounted_in(&wire.flow).or_else(|| bodies.find_map(|body| uncounted_in(&body.flow)))
+  });
+  let mut entered = instance
+    .state
+    .iter()
+    .filter(|_| revisions.revision > 0)
+    .flat_map(Engine::function_bodies);
+  found.or_else(|| entered.find_map(|body| uncounted_in(&body.flow)))
 }
 
 /// One activation of one instance.

@@ -1,0 +1,716 @@
+//! Limits of a run (docs/run-limits.md): with a fuel limit and a value limit
+//! what a program makes is bounded, whatever it does; one that stays within
+//! them gives what it gives without; and nothing in it can catch a limit.
+//! Driven through `Mesh::tick_budgeted`, as a host does. A file of its own:
+//! an allocator counts what each thread holds.
+//!
+//! `LIMIT_SEEDS=0..100000 cargo test --release -p otter-lang --test limits`
+//! runs more generated programs.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::Arc;
+
+use otter_core::compose::CompiledWire;
+use otter_core::{Budget, Catalog, Mesh, Outcome, RunBudget, ShardDef, Type, Var, WireDef, shards};
+use otter_lang::{MemoryFiles, Program, Source};
+
+#[path = "common/programs.rs"]
+mod programs;
+
+struct Counting;
+thread_local! {
+  /// Bytes requested and not given back by this thread, and the most so far.
+  static HELD: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+fn count(bytes: isize) {
+  let _ = HELD.try_with(|held| {
+    let (now, most) = held.get();
+    held.set((now + bytes, most.max(now + bytes)));
+  });
+}
+
+// SAFETY: the system's allocator, counted.
+unsafe impl GlobalAlloc for Counting {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    count(layout.size() as isize);
+    unsafe { System.alloc(layout) }
+  }
+  unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+    count(-(layout.size() as isize));
+    unsafe { System.dealloc(p, layout) }
+  }
+  unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    // The old and the new may be there together.
+    count(size as isize);
+    let new = unsafe { System.realloc(p, layout, size) };
+    count(-(layout.size() as isize));
+    new
+  }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// Runs `f`; the most this thread held meanwhile above what it did before.
+fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+  let before = HELD.with(|held| {
+    let (now, _) = held.get();
+    held.set((now, now));
+    now
+  });
+  let result = f();
+  let (_, most) = HELD.with(Cell::get);
+  (result, (most - before) as usize)
+}
+
+/// What a run may hold, as docs/run-limits.md §3 says: so many bytes for each
+/// unit of fuel spent, and a little whatever it does.
+const PER_UNIT: usize = 4;
+const ANYWAY: usize = 64 << 10;
+
+fn load(text: &str) -> Program {
+  let catalog = Catalog::new(&[shards::CATALOG, &[&host::CATCHES]]).expect("the core catalog");
+  let source = Source::new("t.otr", text);
+  Program::load_with(
+    source,
+    &catalog,
+    &Default::default(),
+    &MemoryFiles::default(),
+  )
+  .unwrap_or_else(|(_, d)| panic!("{d:?}\n{text}"))
+}
+
+/// A mesh with the program's functions, the mesh variable `m`, and `Main`
+/// compiled as a wire.
+fn compiled(program: &Program, depth: usize) -> Result<(Mesh, Arc<CompiledWire>), String> {
+  let mut mesh = Mesh::new();
+  mesh.declare_var("m", Var::Int(0), true);
+  mesh.set_max_call_depth(depth);
+  for f in &program.lowered.functions {
+    mesh.add_function(f.clone());
+  }
+  mesh.add_wire(WireDef {
+    name: "main".into(),
+    looped: false,
+    flow: vec![ShardDef::call("Main", vec![])],
+  });
+  let wire = mesh
+    .compile("main", Type::none())
+    .map_err(|e| format!("{e:?}"))?;
+  Ok((mesh, wire))
+}
+
+fn fuel(units: u64) -> RunBudget {
+  let budget = Budget {
+    fuel: Some(units),
+    ..Default::default()
+  };
+  budget.start()
+}
+
+/// Runs the wire to its end, whatever that is.
+fn run(mesh: &mut Mesh, wire: &Arc<CompiledWire>, budget: &RunBudget) -> Outcome {
+  let id = mesh.spawn(wire, Var::None).expect("spawns");
+  mesh.tick_budgeted(budget);
+  mesh.take_outcome(id).expect("finished")
+}
+
+/// The code of the limit an outcome names, if one ended the run.
+fn limit(outcome: &Outcome) -> Option<&'static str> {
+  match outcome {
+    Outcome::Failed(err) => {
+      let code = err.diagnostic()?.code;
+      matches!(code, "out-of-fuel" | "value-limit" | "uncounted-shard").then_some(code)
+    }
+    _ => None,
+  }
+}
+
+/// Programs that ask for gigabytes, or for work without end, in a few
+/// hundred instructions.
+fn greedy() -> Vec<(&'static str, String)> {
+  let tree = "none | ToAny | Var(v) Repeat({ [v v] | ToAny | Update(v) } times: 50)";
+  let tables = "none | ToAny | Var(v) Repeat({ {a: v b: v} | ToAny | Update(v) } times: 50)";
+  let open = "{} | Var(t) none | ToAny | Var(v) Repeat({ {} | Var(u) v | Update(u \"k\") v | Update(u \"l\") u | ToAny | Update(v) } times: 50)";
+  let long = "\"a\" | String.PadEnd(width: 60000) = k";
+  let list = |of: &str| format!("[] | Var(s) Repeat({{ {of} | Push(s) }} forever: true)");
+  let programs = [
+    ("a text doubled", "\"aaaaaaaa\" | Var(s) Repeat({ [s s] | String.Format | Update(s) } times: 50)".into()),
+    ("a text doubled as an f-string", "\"aaaaaaaa\" | Var(s) Repeat({ f\"{s}{s}\" | Update(s) } times: 50)".into()),
+    ("a text appended to itself", "\"aaaaaaaa\" | Var(s) Repeat({ s | AppendTo(s) } times: 50)".into()),
+    ("a text put before itself", "\"aaaaaaaa\" | Var(s) Repeat({ s | PrependTo(s) } times: 50)".into()),
+    ("texts kept", "\"\" | Var(t) [] | Var(s) Repeat({ \"b\" | AppendTo(t) t | Push(s) } forever: true)".into()),
+    ("a text padded", "\"a\" | String.PadEnd(width: 1000000000000)".into()),
+    ("bytes as hex, again", "\"aaaaaaaa\" | Var(s) Repeat({ s | ToHex | Update(s) } times: 50)".into()),
+    ("a list pushed to", list("1")),
+    ("small lists kept", list("[1]")),
+    ("lists grown by one and kept", "[] | Var(all) Repeat({ [] | Var(s) 1 | Push(s) s | Push(all) } forever: true)".into()),
+    ("a list extended by itself", "[1 2] | Var(s) Repeat({ s | Extend(s) } times: 50)".into()),
+    ("a list pushed to while shared", "[1 2] | Var(s) Repeat({ s = held 1 | Push(s) } forever: true)".into()),
+    ("a list read from the front", "[0] | Var(s) Repeat({ 1 | Push(s) } times: 1500) Repeat({ 1 | Push(s) PopFront(s) } forever: true)".into()),
+    ("records kept", list("{a: 1 b: 2.0 c: \"x\"}")),
+    ("records that hold the last", "none | ToAny | Var(v) Repeat({ {a: v b: 1} | ToAny | Update(v) } times: 100)".into()),
+    ("a table grown", "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } forever: true)".into()),
+    ("a table changed while shared", "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } times: 900) Repeat({ t = held 1 | Update(t \"5\") } forever: true)".into()),
+    ("lists of lists printed", format!("{tree} v | ToString")),
+    ("lists of lists in a text", format!("{tree} f\"{{v}}\"")),
+    ("lists of lists compared", format!("{tree} v | Is(v)")),
+    ("lists of lists asserted", format!("{tree} v | Assert.Is(v)")),
+    ("lists of lists looked for", format!("{tree} [v] = in v | IsAny(in)")),
+    ("lists of lists matched", format!("{tree} v | Match([1 {{1}}] default: {{2}})")),
+    ("tables of tables printed", format!("{tables} v | ToString")),
+    ("open tables of tables printed", format!("{open} v | ToString")),
+    ("a run looked for", "[] | Var(s) [] | Var(r) Repeat({ 1 | Push(s) } times: 1500) Repeat({ 1 | Push(r) } times: 700) 2 | Push(r) Repeat({ s | IndexOf(r) } forever: true)".into()),
+    ("a long key looked up", format!("{long} {{}} | Var(t) 1 | Update(t k) Repeat({{ t | Take(k) }} forever: true)")),
+    ("a long key that is not there", format!("{long} {{a: 1}} | ToAnyTable | Var(t) Repeat({{ t | Take(k) }} forever: true)")),
+    ("a long key set", format!("{long} {{}} | Var(t) Repeat({{ 1 | Update(t k) }} forever: true)")),
+    ("a long key asked for with a default", format!("{long} {{}} | Var(t) Repeat({{ Get(t k default: 1) }} forever: true)")),
+    ("long keys gone through", format!("{long} {{}} | Var(t) 1 | Update(t k) f\"{{k}}b\" = l 2 | Update(t l) Repeat({{ t | Map({{ToAny}}) }} forever: true)")),
+    ("a type asked of a long list", "[] | Var(s) Repeat({ 1 | Push(s) } times: 1500) s | ToAny | Var(any) Repeat({ Get(any default: 1) } forever: true)".into()),
+    ("a long text counted", format!("{long} Repeat({{ k | Count }} forever: true)")),
+    ("a long text read as a number", format!("{long} Repeat({{ k | StringToBytes }} forever: true)")),
+  ];
+  let mut programs: Vec<(&'static str, String)> = programs.into();
+  for (name, body) in [
+    (
+      "texts joined",
+      r#""aaaaaaaa" | Var(s) Repeat({ [s s] | String.Join | Update(s) } times: 50)"#,
+    ),
+    (
+      "texts joined with themselves",
+      r#""aaaaaaaa" | Var(s) Repeat({ [s s] = two two | String.Join(s) | Update(s) } times: 50)"#,
+    ),
+    (
+      "a list joined",
+      r#""aaaaaaaa" | Var(s) [] | Var(all) Repeat({ s | Push(all) all | String.Join | Update(s) } times: 50)"#,
+    ),
+    (
+      "a text put into itself",
+      r#""aaaaaaaa" | Var(s) Repeat({ s | String.Replace("a" s) | Update(s) } times: 50)"#,
+    ),
+    (
+      "a text split",
+      r#""a" | String.PadEnd(width: 1000 with: "a") = s [] | Var(all) Repeat({ s | String.Split("a") | Push(all) } forever: true)"#,
+    ),
+    (
+      "a text split at itself",
+      r#""a" | String.PadEnd(width: 1000 with: "a") = s [] | Var(all) Repeat({ s | String.Split("aa" keep-separator: true) | Push(all) } forever: true)"#,
+    ),
+    (
+      "a text of escapes",
+      r#"" " | String.PadEnd(width: 9000) = s [] | Var(all) Repeat({ s | String.EncodeURI | Push(all) } forever: true)"#,
+    ),
+    (
+      "base64 of base64",
+      r#""  " | Var(s) Repeat({ s | ToBase64 | Update(s) } times: 90)"#,
+    ),
+    (
+      "letters that grow in upper case",
+      r#""ΐ" | String.PadEnd(width: 9000 with: "ΐ") = s [] | Var(all) Repeat({ s | String.ToUpper | Push(all) } forever: true)"#,
+    ),
+    (
+      "parts of a list kept",
+      r#"[] | Var(s) Repeat({ 1 | Push(s) } times: 1500) [] | Var(all) Repeat({ s | Slice(from: 1) | Push(all) } forever: true)"#,
+    ),
+    (
+      "a list sorted again",
+      r#"[] | Var(s) "a" | String.PadEnd(width: 600) = t Repeat({ [t "b"] | Push(s) } times: 90) [] | Var(all) Repeat({ s | Sort | Push(all) } forever: true)"#,
+    ),
+    (
+      "json of json",
+      r#""\"" | Var(s) Repeat({ s | ToJson | Update(s) } times: 50)"#,
+    ),
+    (
+      "json with much space",
+      r#"1 | ToAny | Var(v) Repeat({ [v] | ToAny | Update(v) } times: 50) [] | Var(all) Repeat({ v | Push(all) } times: 50) all | ToJson(indent: 16)"#,
+    ),
+    (
+      "json lists read",
+      r#""[[]" | Var(s) Repeat({ ",[]" | AppendTo(s) } times: 1000) "]" | AppendTo(s) [] | Var(all) Repeat({ s | FromJson | Push(all) } forever: true)"#,
+    ),
+    (
+      "json tables read",
+      r#""{" | Var(s) 9999 | Var(i) Repeat({ ["\"" i "\":0,"] | String.Format | AppendTo(s) i | Math.Subtract(1) | Update(i) } times: 400) "\"0\":0}" | AppendTo(s) [] | Var(all) Repeat({ s | FromJson | Push(all) } forever: true)"#,
+    ),
+    (
+      "a json text too large as a value",
+      r#""[[]" | Var(s) Repeat({ ",[]" | AppendTo(s) } times: 4000) "]" | AppendTo(s) s | FromJson"#,
+    ),
+    // Shards nobody looked at yet, or that cannot be counted: refused, not
+    // run.
+    ("Log", r#""x" | Log"#),
+    ("Maybe", "Maybe({1} silent: true)"),
+    ("Remove", "[1 2] | Var(s) Remove(s {Is(1)})"),
+    ("Date.Parse", r#""2026-12-29" | Date.Parse"#),
+  ] {
+    programs.push((name, body.into()));
+  }
+  programs.push(("lists of lists as json", format!("{tree} v | ToJson")));
+  programs.push((
+    "lists of lists as spaced json",
+    format!("{tree} v | ToJson(indent: 4)"),
+  ));
+  programs
+}
+
+fn main_of(body: &str) -> String {
+  format!("@fn(Main input: None output: Any params: {{}} {{ {body}  none | ToAny }})")
+}
+
+/// Each greedy program ends at a limit, soon, having held what the fuel it
+/// spent allows; also inside calls, on the flat stack and on frames.
+#[test]
+#[cfg_attr(miri, ignore = "millions of instructions")]
+fn greedy_programs_end_within_their_bound() {
+  let (units, bytes) = (1_000_000, 64 << 10);
+  let mut worst = (0.0, "");
+  for (name, body) in greedy() {
+    let refused = matches!(name, "Log" | "Maybe" | "Remove" | "Date.Parse");
+    let called = format!(
+      "@fn(Work input: Int output: Any params: {{}} {{ = n  n | If({{IsMore(0)}} {{ n | Math.Subtract(1) | Work }} {{ {body}  none | ToAny }}) }})
+@fn(Main input: None output: Any params: {{}} {{ 3 | Work }})"
+    );
+    for text in [main_of(&body), called] {
+      for flat in [true, false] {
+        let program = load(&text);
+        let (mut mesh, wire) = compiled(&program, 64).unwrap_or_else(|e| panic!("{name}: {e}"));
+        mesh.set_flat_calls(flat);
+        let budget = fuel(units).limit_values(bytes);
+        let started = std::time::Instant::now();
+        let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
+        let code = limit(&outcome);
+        assert_eq!(
+          (code.is_some(), code == Some("uncounted-shard")),
+          (true, refused),
+          "{name}, flat {flat}: {:.300}",
+          format!("{outcome:?}")
+        );
+        if refused {
+          assert_eq!(budget.fuel_used(), 0, "{name} ran");
+        }
+        let spent = budget.fuel_used().min(units) as usize;
+        assert!(
+          held <= PER_UNIT * spent + ANYWAY,
+          "{name}, flat {flat}: held {held} bytes for {spent} units"
+        );
+        let each = held.saturating_sub(ANYWAY) as f64 / spent.max(1) as f64;
+        if each > worst.0 {
+          worst = (each, name);
+        }
+        let slow = std::time::Duration::from_secs(if cfg!(debug_assertions) { 20 } else { 2 });
+        assert!(started.elapsed() < slow, "{name}: {:?}", started.elapsed());
+      }
+    }
+  }
+  println!("the most for a unit: {:.2} bytes, {}", worst.0, worst.1);
+}
+
+/// Without a value limit the same programs would take what there is: that the
+/// tests above mean something. One that stops by itself shows it.
+#[test]
+fn fuel_alone_does_not_bound_memory() {
+  let body = "\"aaaaaaaa\" | Var(s) Repeat({ [s s] | String.Format | Update(s) } times: 20)";
+  let program = load(&main_of(body));
+  let (mut mesh, wire) = compiled(&program, 64).unwrap();
+  let budget = fuel(1000);
+  let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
+  assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+  assert!(held > 8 << 20, "{held}");
+}
+
+/// What call sites keep for their next call is paid for: a tree of them would
+/// hold gigabytes for a few units each.
+#[test]
+#[cfg_attr(miri, ignore = "millions of instructions")]
+fn a_tree_of_kept_frames_is_paid_for() {
+  let mut text = String::from(
+    "@fn(F0 input: Int output: Int params: {} { Match([1 {2}] default: {Math.Add(1)}) })\n",
+  );
+  for i in 1..24 {
+    let j = i - 1;
+    text += &format!(
+      "@fn(F{i} input: Int output: Int params: {{}} {{ F{j} | Match([-1 {{0}}] default: {{F{j}}}) }})\n"
+    );
+  }
+  text += "@fn(Main input: None output: Any params: {} { 0 | F23 | ToAny })";
+  let program = load(&text);
+  let (mut mesh, wire) = compiled(&program, 64).unwrap();
+  let budget = fuel(1_000_000).limit_values(64 << 10);
+  let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
+  assert_eq!(limit(&outcome), Some("out-of-fuel"), "{outcome:?}");
+  assert!(held <= PER_UNIT * 1_000_000 + ANYWAY, "{held}");
+}
+
+/// So is the flat stack, and the slots a call lets go of.
+#[test]
+#[cfg_attr(miri, ignore = "millions of instructions")]
+fn wide_calls_are_paid_for() {
+  let slots: String = (0..3000).map(|i| format!("n | Var(v{i}) ")).collect();
+  let text = |call: &str| {
+    format!(
+      "@fn(Wide input: Int output: Int params: {{}} {{ = n  n | When({{IsMore(1000000)}} {{ {slots} }})  n | If({{IsLessEqual(0)}} {{0}} {{ n | Math.Subtract(1) | Wide }}) }})
+@fn(Main input: None output: Any params: {{}} {{ {call}  none | ToAny }})"
+    )
+  };
+  for flat in [true, false] {
+    // Deep: the slots of a hundred calls at once are 9.6 MB.
+    let program = load(&text("5000 | Wide"));
+    let (mut mesh, wire) = compiled(&program, 10_000).unwrap();
+    mesh.set_flat_calls(flat);
+    let budget = fuel(1_000_000).limit_values(64 << 10);
+    let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
+    assert_eq!(
+      limit(&outcome),
+      Some("out-of-fuel"),
+      "flat {flat}: {outcome:?}"
+    );
+    // The step that is refused was not taken; a frame of the engine's is
+    // built, then paid for.
+    assert!(held <= 2 * 1_000_000 + (512 << 10), "flat {flat}: {held}");
+    // Often: a call for a handful of units may not let go of 3,000 slots.
+    let program = load(&text("Repeat({ 0 | Wide } forever: true)"));
+    let (mut mesh, wire) = compiled(&program, 64).unwrap();
+    mesh.set_flat_calls(flat);
+    let started = std::time::Instant::now();
+    let budget = fuel(1_000_000).limit_values(64 << 10);
+    let outcome = run(&mut mesh, &wire, &budget);
+    assert_eq!(limit(&outcome), Some("out-of-fuel"), "{outcome:?}");
+    let slow = std::time::Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 });
+    assert!(
+      started.elapsed() < slow,
+      "flat {flat}: {:?}",
+      started.elapsed()
+    );
+  }
+}
+
+/// A composite of a host's that turns every failure of its flow into none.
+mod host {
+  use otter_core::describe::{Forms, OutputDesc, ParamDecl, Params, Requirement, ShardDesc};
+  use otter_core::flow::CompiledFlow;
+  use otter_core::{ActivationCtx, Args, ComposeCtx, Composed, ControlShard, ControlStep};
+  use otter_core::{Result, ShardType, Type, Var};
+
+  static PARAMS: &[ParamDecl] = &[ParamDecl::new(
+    "action",
+    "",
+    Forms::FLOW,
+    &[],
+    Requirement::Required,
+  )];
+  pub static CATCHES: ShardType = ShardType::new(ShardDesc {
+    params: Params::Declared(PARAMS),
+    output: OutputDesc::Fixed(otter_core::describe::TypeName::None),
+    effects: otter_core::signature::Effects::NONE,
+    lifetime: otter_core::signature::Lifetime::Stateless,
+    ..ShardDesc::undocumented("Catches", 1)
+  })
+  .controlled_by::<Catches>();
+
+  pub struct Catches;
+
+  impl ControlShard for Catches {
+    type Compiled = Vec<CompiledFlow>;
+    type State = ();
+    const NAME: &'static str = "Catches";
+
+    fn compose(args: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<Vec<CompiledFlow>>> {
+      let input = ctx.input();
+      let flow = ctx.compose_flow_conditional(args.flow("action").expect("decoded"), input)?;
+      Ok(Composed {
+        compiled: vec![flow],
+        output: Type::none(),
+      })
+    }
+
+    fn flows(compiled: &Vec<CompiledFlow>) -> &[CompiledFlow] {
+      compiled
+    }
+
+    fn resume(
+      _: &Vec<CompiledFlow>,
+      (): &mut (),
+      _: &mut ActivationCtx<'_>,
+      input: &Var,
+      completion: Option<Result<Var>>,
+    ) -> Result<ControlStep> {
+      Ok(match completion {
+        None => ControlStep::Enter(0, input.clone()),
+        Some(_) => ControlStep::Complete(Var::None),
+      })
+    }
+  }
+}
+
+/// Nothing in a program catches the end of its run: not `Maybe`, with or
+/// without another flow to go on with, in a loop or a call, nor a composite of
+/// the host's. An ordinary failure they catch as ever.
+#[test]
+fn nothing_catches_a_limit() {
+  let ends = "Repeat({1} forever: true)";
+  let ways = [
+    "Maybe({ACTION} silent: true)",
+    "Maybe({ACTION})",
+    "Maybe({ACTION} {2} silent: true)",
+    "Maybe({ACTION} {ToString} error: true silent: true)",
+    "Maybe({Maybe({ACTION} silent: true)} silent: true)",
+    "Repeat({ Maybe({ACTION} silent: true) } times: 3)",
+    "Maybe({1 | Calls} silent: true)",
+    "Catches({ACTION})",
+    "Maybe({Catches({ACTION})} {2} silent: true)",
+  ];
+  let program = |way: &str, action: &str| {
+    load(&format!(
+      "@fn(Calls input: Int output: Int params: {{}} {{ {action}  1 }})
+@fn(Main input: None output: Any params: {{}} {{ {}  none | ToAny }})",
+      way.replace("ACTION", action)
+    ))
+  };
+  for way in ways {
+    let caught = program(way, "\"no\" | Fail");
+    let (mut mesh, wire) = compiled(&caught, 64).unwrap();
+    let outcome = run(&mut mesh, &wire, &fuel(10_000));
+    assert!(
+      matches!(outcome, Outcome::Completed(_)),
+      "{way}: {outcome:?}"
+    );
+
+    let endless = program(way, ends);
+    let (mut mesh, wire) = compiled(&endless, 64).unwrap();
+    // At every unit: also as the last thing the run does.
+    for units in (1..200).chain([10_000]) {
+      let budget = fuel(units);
+      let outcome = run(&mut mesh, &wire, &budget);
+      assert_eq!(limit(&outcome), Some("out-of-fuel"), "{way}, {units}");
+      assert_eq!(budget.fuel_used(), units + 1, "{way}: went on");
+    }
+    let cancel = otter_core::CancelToken::default();
+    cancel.cancel();
+    for budget in [
+      Budget {
+        cancel: Some(cancel),
+        ..Default::default()
+      },
+      Budget {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+      },
+    ] {
+      let outcome = run(&mut mesh, &wire, &budget.start());
+      let cancelled = matches!(outcome, Outcome::Failed(otter_core::Error::Cancelled));
+      assert!(cancelled, "{way}: {outcome:?}");
+    }
+    // Neither may run under a value limit at all.
+    let budget = fuel(1000).limit_values(1000);
+    let outcome = run(&mut mesh, &wire, &budget);
+    assert_eq!(limit(&outcome), Some("uncounted-shard"), "{way}");
+    assert_eq!(budget.fuel_used(), 0, "{way}");
+  }
+}
+
+/// A reload may bring a shard that does not count: looked at again.
+#[test]
+fn a_reload_is_looked_at_again() {
+  let program = |body: &str| {
+    load(&format!(
+      "@fn(Work input: Int output: Int params: {{}} {{ {body} }})
+@fn(Again input: Int output: Int params: {{}} {{ = n  n | If({{Is(0)}} {{1 | Work}} {{ n | Math.Subtract(1) | Again }}) }})
+@fn(Loop input: None output: Int params: {{}} {{ 2 | Again }})"
+    ))
+  };
+  let wires = |mesh: &mut Mesh, program: &Program| {
+    for f in &program.lowered.functions {
+      mesh.add_function(f.clone());
+    }
+    mesh.add_wire(WireDef {
+      name: "looping".into(),
+      looped: true,
+      flow: vec![ShardDef::call("Loop", vec![])],
+    });
+    mesh.compile("looping", Type::none()).unwrap()
+  };
+  let mut mesh = Mesh::new();
+  let wire = wires(&mut mesh, &program("Math.Add(1)"));
+  let id = mesh.spawn(&wire, Var::None).unwrap();
+  let budget = fuel(1_000_000).limit_values(1000);
+  for _ in 0..3 {
+    assert_eq!(mesh.tick_budgeted(&budget), 1);
+  }
+  let mut next = mesh.revision();
+  // As many effects as before: `Remove` has none, and does not count.
+  wires(
+    &mut next,
+    &program("= n [1 2] | Var(s) Remove(s {Is(1)}) n"),
+  );
+  mesh.install_revision(next, &Default::default());
+  assert_eq!(mesh.tick_budgeted(&budget), 0);
+  let outcome = mesh.take_outcome(id).expect("ended");
+  assert_eq!(limit(&outcome), Some("uncounted-shard"), "{outcome:?}");
+}
+
+/// The limits hold over all ticks of a run and all its instances together.
+#[test]
+fn a_run_of_many_ticks_and_instances_has_one_budget() {
+  let program = load(
+    "@fn(Main input: None output: Any params: {} { [] | Var(s) Repeat({ [1 2 3] | Push(s) Pause } forever: true) none | ToAny })",
+  );
+  let (mut mesh, wire) = compiled(&program, 64).unwrap();
+  let budget = fuel(20_000).limit_values(1 << 20);
+  let ids: Vec<_> = (0..3)
+    .map(|_| mesh.spawn(&wire, Var::None).unwrap())
+    .collect();
+  let (ticks, held) = peak(|| {
+    let mut ticks = 0;
+    while mesh.tick_budgeted(&budget) > 0 {
+      ticks += 1;
+    }
+    ticks
+  });
+  assert!(ticks > 10, "{ticks}");
+  assert!(held < PER_UNIT * 20_000 + ANYWAY, "{held}");
+  for id in ids {
+    let outcome = mesh.take_outcome(id).expect("ended");
+    assert_eq!(limit(&outcome), Some("out-of-fuel"));
+  }
+}
+
+fn seeds() -> std::ops::Range<u64> {
+  match std::env::var("LIMIT_SEEDS") {
+    Ok(range) => {
+      let (from, to) = range.split_once("..").expect("FROM..TO");
+      from.parse().expect("a number")..to.parse().expect("a number")
+    }
+    Err(_) if cfg!(miri) => 0..4,
+    Err(_) => 0..if cfg!(debug_assertions) { 200 } else { 4000 },
+  }
+}
+
+#[derive(Default)]
+struct Seen {
+  invalid: u64,
+  long: u64,
+  alike: u64,
+  failed: u64,
+  cut: u64,
+  worst: f64,
+}
+
+/// Programs that spend more than this are left out.
+const WHOLE: u64 = 100_000;
+
+/// A generated program with a value limit it does not reach and without: the
+/// same value or failure and the same mesh, in each way it can run. Then with
+/// limits it does reach, holding no more than they allow.
+fn compare(seed: u64, seen: &mut Seen) {
+  let text = programs::generate_counted(seed);
+  let program = load(&text);
+  let depth = if seed.is_multiple_of(5) { 3 } else { 64 };
+  for (flat, literal) in [(true, false), (false, false), (true, true)] {
+    let Ok((mut mesh, wire)) = compiled(&program, depth) else {
+      seen.invalid += 1;
+      return;
+    };
+    mesh.set_flat_calls(flat);
+    Mesh::set_literal_code(literal);
+    let mut go = |budget: &RunBudget| {
+      mesh.set_var("m", Var::Int(0));
+      let outcome = run(&mut mesh, &wire, budget);
+      let shown = match &outcome {
+        Outcome::Completed(v) => format!("{v:?}"),
+        other => format!("{other:?}"),
+      };
+      (limit(&outcome), (shown, mesh.get_var("m")))
+    };
+    let free = fuel(WHOLE);
+    let (ended, without) = go(&free);
+    if ended.is_some() {
+      seen.long += 1;
+      break;
+    }
+    let roomy = fuel(1 << 40).limit_values(1 << 30);
+    let ((ended, with), held) = peak(|| go(&roomy));
+    assert_eq!(ended, None, "seed {seed}: {with:?}\n{text}");
+    assert_eq!(with, without, "seed {seed}, flat {flat}, {literal}\n{text}");
+    seen.alike += 1;
+    seen.failed += u64::from(with.0.contains("Failed"));
+    let spent = roomy.fuel_used();
+    let within = |held: usize, spent: u64| {
+      let bound = PER_UNIT * spent as usize + ANYWAY;
+      assert!(held <= bound, "seed {seed}: {held} for {spent}\n{text}");
+      held.saturating_sub(ANYWAY) as f64 / spent as f64
+    };
+    seen.worst = seen.worst.max(within(held, spent));
+    let cuts = if cfg!(miri) { 2 } else { 12 };
+    for i in 1..cuts {
+      let units = spent * i / cuts;
+      let tight = fuel(units).limit_values(if i % 2 == 0 { 256 } else { 1 << 30 });
+      let ((ended, got), held) = peak(|| go(&tight));
+      match ended {
+        None => assert!(got.0.contains("Failed"), "seed {seed}: {got:?}\n{text}"),
+        Some(code) => assert_ne!(code, "uncounted-shard", "seed {seed}\n{text}"),
+      }
+      within(held, units);
+      seen.cut += 1;
+    }
+    // And the mesh is as good as before.
+    let again = fuel(1 << 40).limit_values(1 << 30);
+    assert_eq!(go(&again).1, without, "seed {seed}, again\n{text}");
+    if flat && !literal {
+      assert_eq!(
+        again.fuel_used(),
+        spent,
+        "seed {seed}: another count\n{text}"
+      );
+    }
+  }
+  Mesh::set_literal_code(false);
+}
+
+#[test]
+fn a_limit_that_is_not_reached_changes_nothing() {
+  let seeds = seeds();
+  let next = std::sync::atomic::AtomicU64::new(seeds.start);
+  let work = || {
+    let mut seen = Seen::default();
+    loop {
+      let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      if seed >= seeds.end {
+        return seen;
+      }
+      if cfg!(miri) {
+        println!("seed {seed}");
+      }
+      compare(seed, &mut seen);
+    }
+  };
+  let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+  let all: Vec<Seen> = if cfg!(target_family = "wasm") {
+    vec![work()]
+  } else {
+    std::thread::scope(|scope| {
+      let running: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+      running
+        .into_iter()
+        .map(|t| t.join().expect("agrees"))
+        .collect()
+    })
+  };
+  let sum = |of: fn(&Seen) -> u64| all.iter().map(of).sum::<u64>();
+  let (invalid, long, alike) = (sum(|s| s.invalid), sum(|s| s.long), sum(|s| s.alike));
+  let worst = all.iter().map(|s| s.worst).fold(0.0, f64::max);
+  println!(
+    "seeds {seeds:?}: {alike} runs alike, {} of them failed, {} cut short, {long} too long, {invalid} not valid; at most {worst:.2} bytes for a unit",
+    sum(|s| s.failed),
+    sum(|s| s.cut)
+  );
+  let count = seeds.end - seeds.start;
+  if count >= 100 {
+    assert!(
+      (invalid + long) * 3 < count,
+      "{invalid} and {long} of {count}"
+    );
+    assert!(sum(|s| s.failed) > 0 && sum(|s| s.cut) > count);
+  }
+}

@@ -618,6 +618,19 @@ pub trait PureOp: 'static {
   }
 }
 
+/// A sequence's elements or a table's entries, charged as the work of looking
+/// at each.
+pub(crate) fn meter_elements(input: &Var, meter: &Meter) -> Result<()> {
+  if !meter.sizes() {
+    return Ok(());
+  }
+  meter.charge(match input {
+    Var::Seq(items) => items.len(),
+    Var::Table(table) => table.len(),
+    _ => 0,
+  } as u64)
+}
+
 /// A string's bytes, charged as the work of reading it through.
 pub(crate) fn meter_bytes(input: &Var, meter: &Meter) -> Result<()> {
   let len = match input {

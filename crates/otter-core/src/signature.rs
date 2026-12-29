@@ -407,9 +407,13 @@ pub struct Analysis {
   pub uses: Vec<MeshAccess>,
   pub mutates: Vec<MeshAccess>,
   pub occurrences: Occurrences,
-  /// The first native shard reached that a compose-time evaluation may not
-  /// run (`compose_time::eligible`), by name.
+  /// A native shard reached that a compose-time evaluation may not run
+  /// (`compose_time::eligible`), by name: the first, but one that is
+  /// `uncounted` before any that is not.
   pub not_compose_time: Option<&'static str>,
+  /// That shard may not run under a value limit either
+  /// (`compose_time::counted`).
+  pub(crate) uncounted: bool,
   /// The path to the first shard reached that reads or assigns a mesh
   /// variable, relative like the occurrences.
   pub mesh_at: Option<Vec<PathStep>>,
@@ -423,11 +427,18 @@ impl Default for Analysis {
       mutates: Vec::new(),
       occurrences: Occurrences::default(),
       not_compose_time: None,
+      uncounted: false,
       mesh_at: None,
     }
   }
 }
 impl Analysis {
+  /// A shard reached that is not known to count what it allocates, by name:
+  /// with one, a run under a value limit is refused
+  /// (`RunBudget::limit_values`).
+  pub fn uncounted_shard(&self) -> Option<&'static str> {
+    self.not_compose_time.filter(|_| self.uncounted)
+  }
   pub(crate) fn access(&mut self, name: &str, ty: Type, write: bool) {
     let target = if write {
       &mut self.mutates
@@ -461,8 +472,9 @@ impl Analysis {
       self.access(&access.name, access.ty, true);
     }
     self.occurrences.include(&child.occurrences, prefix);
-    if self.not_compose_time.is_none() {
+    if self.not_compose_time.is_none() || child.uncounted && !self.uncounted {
       self.not_compose_time = child.not_compose_time;
+      self.uncounted = child.uncounted;
     }
   }
   pub fn mesh_json(accesses: &[MeshAccess]) -> String {

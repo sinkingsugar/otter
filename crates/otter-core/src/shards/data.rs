@@ -108,6 +108,9 @@ impl LeafShard for Take {
     match code {
       TakeCode::Key(key) => {
         let key = key.get(ctx);
+        if let Some(meter) = ctx.meter() {
+          meter.key(&key)?;
+        }
         take_value(input, &key).map(Flow::Next)
       }
       TakeCode::Slot(index) => take_slot(input, *index).map(Flow::Next),
@@ -365,6 +368,7 @@ pub(crate) fn set_entry(
   };
   if let Some(meter) = meter {
     meter.nest(value)?;
+    meter.key(key)?;
     let entry = std::mem::size_of::<(Arc<str>, Var)>();
     let adds = matches!(key, Var::String(key) if !table.contains_key(key));
     let bytes = (table.len() + usize::from(adds)) * entry;
@@ -458,11 +462,12 @@ impl LeafShard for TakePath {
     Ok(())
   }
 
-  fn activate(keys: &Var, _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
-    Ok(Flow::Next(take_lenient(
-      input,
-      keys.as_seq().unwrap_or(&[]),
-    )))
+  fn activate(keys: &Var, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    let keys = keys.as_seq().unwrap_or(&[]);
+    if let Some(meter) = ctx.meter() {
+      keys.iter().try_for_each(|key| meter.key(key))?;
+    }
+    Ok(Flow::Next(take_lenient(input, keys)))
   }
 }
 

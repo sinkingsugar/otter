@@ -660,8 +660,15 @@ impl LeafShard for IndexOf {
     } else {
       std::slice::from_ref(&item)
     };
-    let found = |i: &usize| items[*i..].iter().zip(run).all(|(a, b)| values_equal(a, b));
     let candidates = 0..(items.len() + 1).saturating_sub(run.len());
+    // Each element is compared once with one item, which reading the input
+    // paid for, but up to `run.len()` times with a run of them.
+    if let Some(meter) = ctx.meter()
+      && run.len() > 1
+    {
+      return index_of_run(meter, items, run, candidates, c.all).map(Flow::Next);
+    }
+    let found = |i: &usize| items[*i..].iter().zip(run).all(|(a, b)| values_equal(a, b));
     Ok(Flow::Next(if c.all {
       if let Some(meter) = ctx.meter() {
         meter.allocate(items.len().saturating_mul(VAR_SIZE))?;
@@ -676,6 +683,41 @@ impl LeafShard for IndexOf {
       Var::Int(candidates.into_iter().find(found).map_or(-1, |i| i as i64))
     }))
   }
+}
+
+/// `IndexOf` a run of elements in a metered run. Under a value limit each
+/// comparison is charged by the size of the run's element, which bounds it.
+#[cold]
+fn index_of_run(
+  meter: &Meter,
+  items: &[Var],
+  run: &[Var],
+  candidates: std::ops::Range<usize>,
+  all: bool,
+) -> Result<Var> {
+  use crate::compose_time::{TRAVERSAL_BYTES, text_size};
+  meter.allocate(std::mem::size_of_val(run))?;
+  let cost = |v: &Var| match meter.sizes() {
+    true => (text_size(v, usize::MAX).unwrap_or(usize::MAX) / TRAVERSAL_BYTES + 1) as u64,
+    false => 0,
+  };
+  let costs: Vec<u64> = run.iter().map(cost).collect();
+  let mut found = Vec::new();
+  'candidates: for i in candidates {
+    for ((a, b), cost) in items[i..].iter().zip(run).zip(&costs) {
+      meter.charge(*cost)?;
+      if !values_equal(a, b) {
+        continue 'candidates;
+      }
+    }
+    if !all {
+      return Ok(Var::Int(i as i64));
+    }
+    meter.admit((found.len() + 1) * VAR_SIZE)?;
+    meter.allocate(VAR_SIZE)?;
+    found.push(Var::Int(i as i64));
+  }
+  Ok(if all { Var::seq(found) } else { Var::Int(-1) })
 }
 
 // --- First, Last ---

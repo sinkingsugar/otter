@@ -365,6 +365,32 @@ pub(crate) fn rebasable(old: &CompiledFlow, new: &CompiledFlow) -> bool {
   true
 }
 
+/// A shard in `flow`, or in what it calls and holds, that may not run under a
+/// value limit; or an instruction of it.
+pub(crate) fn uncounted_in(flow: &CompiledFlow) -> Option<&'static str> {
+  let mut work = vec![flow];
+  while let Some(flow) = work.pop() {
+    if let Some(shard) = flow.analysis.uncounted_shard() {
+      return Some(shard);
+    }
+    if let Some(instruction) = flow.code.iter().find(|i| !i.op.audited()) {
+      return Some(instruction.op.name());
+    }
+    for control in flow.nodes.iter().filter_map(|node| node.control()) {
+      let children = match control {
+        Control::Call(call) => call.blocks.len(),
+        _ => control.len(),
+      };
+      let flows = (0..children).filter(|i| match control {
+        Control::Call(call) => matches!(call.blocks[*i], BlockArg::Flow(_)),
+        _ => true,
+      });
+      work.extend(flows.map(|i| child_flow(&control, i)));
+    }
+  }
+  None
+}
+
 /// `flow`'s code ended other than at its end (a failure, `Stop`, `Return`
 /// or `Restart`), skipping the `Clear`s after that point: the values of its
 /// hidden slots end here, since the whole flow ends.
@@ -954,6 +980,44 @@ impl Engine {
     Ok(())
   }
 
+  /// `prepare_function_call` in a metered run. A frame built for the site is
+  /// charged once the site owns it, so a failure leaves nothing behind; the
+  /// call, by the locals it releases. Apart, so that the way without a meter
+  /// is as it was.
+  #[inline(never)]
+  fn prepare_metered_call(
+    &mut self,
+    h: Handle,
+    call: &CallCompiled,
+    ctx: &mut ActivationCtx<'_>,
+    meter: &crate::compose_time::Meter,
+  ) -> Result<()> {
+    if !meter.sizes() {
+      return self.prepare_function_call(h, call, ctx);
+    }
+    let held = self.continuation(h).children.first().copied();
+    self.prepare_function_call(h, call, ctx)?;
+    let child = self.continuation(h).children[0];
+    if held != Some(child) {
+      meter.frame(self.kept_bytes(child))?;
+    }
+    let locals = self.frames.get(child).map_or(0, |f| f.locals().len());
+    meter.charge(meter.releases(locals))
+  }
+
+  /// The bytes the frames kept from `child` down take.
+  fn kept_bytes(&self, child: Handle) -> usize {
+    let frame = |h| {
+      let f = self.frames.get(h).expect("invocation frame");
+      let composites = f.states.iter().filter(|s| matches!(s, State::Control(_)));
+      std::mem::size_of::<Frame>()
+        + f.states.len() * std::mem::size_of::<State>()
+        + composites.count() * std::mem::size_of::<Continuation>()
+        + std::mem::size_of_val(f.locals())
+    };
+    self.invocation_frames(child).into_iter().map(frame).sum()
+  }
+
   /// Enters a call site's kept frame (a stateful component, or a stateless
   /// site's cached invocation): resets its program counter, re-pins the
   /// current table (a recursive group below runs on the revision current
@@ -1104,6 +1168,9 @@ impl Engine {
     let c = self.continuation(h);
     c.children.push(child);
     c.resets = resets;
+    if let Some(meter) = ctx.meter.filter(|m| m.sizes()) {
+      meter.frame(self.kept_bytes(child))?;
+    }
     Ok(false)
   }
 
@@ -1644,9 +1711,11 @@ impl Engine {
     // The call site is read through the frame's flow, whose reference
     // is not tied to the frame borrow (the frame stays current).
     let prepared = match flow.nodes[node].control() {
-      Some(Control::Call(call)) => self
-        .prepare_function_call(h, call, ctx)
-        .map(|()| (1, call_entry == Some(true))),
+      Some(Control::Call(call)) => match meter {
+        Some(meter) if METERED => self.prepare_metered_call(h, call, ctx, meter),
+        _ => self.prepare_function_call(h, call, ctx),
+      }
+      .map(|()| (1, call_entry == Some(true))),
       Some(Control::Run(run)) => match self.prepare_run(h, node, run, ctx) {
         Ok(true) => return Next::Continue,
         Ok(false) => Ok((0, run.ignores_input)),
@@ -1932,6 +2001,11 @@ fn dispatch_custom(
       Some(Ok(signal)) => {
         custom.reset_state(state);
         return Ok(Dispatch::Complete(Ok(signal)));
+      }
+      // A limit of the run is not the composite's to handle.
+      Some(Err(err)) if ctx.meter.is_some_and(|m| m.ended_by(&err)) => {
+        custom.reset_state(state);
+        return Err(err);
       }
       Some(Err(err)) => Some(Err(err)),
     };
