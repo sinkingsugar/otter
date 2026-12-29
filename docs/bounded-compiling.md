@@ -1,6 +1,6 @@
 # Compiling source nobody trusts, within bounds
 
-A design, 2026-12-28, on branch `integration`. Nothing here is built. It is for the bar R5 of [runtime-recovery.md](runtime-recovery.md): any source of at most 64 KiB is compiled or refused within 1 s and 64 MiB. The donor is Gemini's entry, dc86d09.
+A design, 2026-12-28. Nothing here is built, and compiling has no bound. It is for the bar R5 of [runtime-recovery.md](runtime-recovery.md): any source of at most 64 KiB is compiled or refused within 1 s and 64 MiB. The donor is another entry of that round, dc86d09.
 
 ## 1. Where it stands
 
@@ -19,6 +19,15 @@ One process per source, one core, `otter check` (the last four: `otter run`), a 
 | unknown names | 66 KB | **1.6 s** | 10 MB | 0.4 GB of output, and suggestions for each |
 | evaluations, each with a loop | 66 KB | **1.1 s** | 17 MB | each has a budget of its own, and there are hundreds |
 | 5,000 names; a text of 21,000 parts; chains of names; a table of 5,000 keys | 66 KB | under 0.1 s | under 35 MB | |
+
+Since then (2026-12-29) two rows end by a rule instead of by running out, and errors print less; no phase has a budget, and the bar is not met:
+
+- the record that doubles is refused, `type-too-large`: a type has at most 65,536 parts written out;
+- the function with two input types at each level is refused, `too-many-input-types`: at most 256 for one function;
+- a diagnostic shows at most 400 characters of its line: 65 KB of `{[ x }`, of `? ) ] }` and of unknown names print 8, 27 and 15 MB, and take 0.2 to 0.9 s;
+- functions that each call the one before twice no longer double the list of what they depend on, and strings nested in strings no longer overflow the parser. Neither was in the table.
+
+The row of `a?.b?…` is as it was, 2.4 s and 1.9 GB on the machine of these figures. The four about bodies copied into callers were not looked at.
 
 Two things are not about compiling and came up on the way:
 
@@ -224,6 +233,6 @@ Each compiles, passes everything, and can stop there.
 1. `desc`, `as_table` and `keys` keep their signatures. What they are asked about is permanent, under a cap.
 2. Commits 1 to 8 first, then a stop. 9 to 11 are a later piece; measurements of records decide 11.
 3. Trusted reloads stay as they are: freeing their types is off unless asked for.
-4. Limits on values at run time are a piece of their own, directly after 8, and come before any host runs strangers' programs.
+4. Limits on values at run time are a piece of their own, directly after 8, and come before any host runs strangers' programs. (Done first, 2026-12-29: [run-limits.md](run-limits.md).)
 
 Commit 0 is in.

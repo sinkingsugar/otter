@@ -1,6 +1,6 @@
 # Limits of a run
 
-Started 2026-12-29, branch `run-limits`. A host that runs a program it did not write can already limit its work (`Budget`: fuel, a deadline, cancellation). This adds a limit on its values, and mends what stood in the way: recursion on a mesh that did not compile the wire, compiling that grew without a bound in a few cases, and `Maybe`, which caught what no program may catch.
+2026-12-29, branch `run-limits`. A host that runs a program it did not write can already limit its work (`Budget`: fuel, a deadline, cancellation). This adds a limit on its values, and mends what stood in the way: recursion on a mesh that did not compile the wire, compiling that grew without a bound in a few cases, and `Maybe`, which caught what no program may catch.
 
 It is not bounded compiling ([bounded-compiling.md](bounded-compiling.md)): a source nobody trusts can still take seconds and hundreds of megabytes to compile. It is the piece that document puts after its commits 1 to 8 (§8, 4), done first.
 
@@ -16,3 +16,81 @@ Written before any code.
 - **L6. No way out.** Out of fuel, over the value limit, past the deadline or cancelled, a run ends: no shard, a host's included, catches that.
 - **L7. The device.** The ESP32 suites pass on all three chips with the least free heap no lower than now by more than 0.5 KB.
 - The cost of a value limit beside a work limit alone is reported, median and worst; it has no bar.
+
+## 2. What counts, and what is refused
+
+`Budget { fuel, .. }.start().limit_values(bytes)`, passed to every `Mesh::tick_budgeted` of the run. For a tool: `CallOptions { fuel, value_bytes, .. }`. An evaluation, `#( )`, has always run so; the same meter does both.
+
+Under a value limit, whatever makes, grows, copies, compares or prints a value asks the meter first. `Meter::allocate`: within the limit, and a unit for each byte. `traverse`: what is compared or printed is measured, with an early end, and costs a unit for 16 bytes. `nest`: what goes into a sequence or a table nests at most 64 levels, and costs a unit for each element in it.
+
+**The VM's instructions** (`vm::code::audit`; the compiler asks for a new one):
+
+| | Instructions |
+|---|---|
+| Fixed: nothing to count | numbers, jumps, loops; copies, moves and loans, which count a reference; a field of a record; calls and returns, but for the stack and the slots below |
+| Counted before it is done, never by the loop | `Make`, `SetSlot`, `SetKey`, `Push`, `Append`, `Text`, `ToText`, `Count`, `Element`, `Leaf`, `Generic` (a rebuilt table, a lenient path), and `Equal`, `JumpEqual`, `Assert`, `ToInt`, `ToFloat`, `Expect` when what they find owns storage |
+| Counted when the key is 16 bytes or longer | `Take`, `TakeLent` |
+
+Builds with output checks stop if the loop itself does one that counts. The flow's own instructions have a second such list (`Op::audited`); one that says no is refused.
+
+**Beside instructions:** the flat stack where it grows past the 2 KB it starts with, a frame of the engine's that a call site keeps, and a unit for 16 slots a call lets go of.
+
+**The shards**, by identity and version (`compose_time::SAFE` and `COUNTED`):
+
+| | |
+|---|---|
+| Run | all that `#( )` may use; `Return`, `Stop`, `Keep`, `Once`, `Pause`, `Time.*`; the `String.*` shards, `Slice`, `Bytes.Join`, base64, LEB128, `ToJson`, `FromJson`, `Sort`, `Fail`, `IsInt` and its kin |
+| Refused | `Log` and `Msg` (what the host keeps of them), `Maybe` (what it makes of an error is not counted, and naming a type in one keeps it for good), `Spawn`, `Wait` and handles, `Remove`, `Date.*`, `Probe` |
+| Refused | every shard of another crate or a host: files, HTTP, SQL, processes, `Regex.*`, `Hash.*` |
+
+A wire that reaches a refused one, through any function, ends with `uncounted-shard` before it runs. It is looked at once for a wire and a revision of the mesh, so also after a reload. `Analysis::uncounted_shard` says it beforehand.
+
+**Found on the way**, at compile time as well: looking up a long key cost nothing; nor did a `Get` with a default whose type has to look at every element, a map over a table with long keys, or `IndexOf` of a run beyond reading it once. At run time a sequence or table something else held was copied at the price of one entry.
+
+## 3. The bound
+
+With F units of fuel and a value limit of V bytes, a run holds at most **4 F + 2 V + 64 KiB** above what it was given: bytes as they are asked of the allocator, which adds its own. Not all of what is held is counted one for one: a growing sequence has its old storage and the new at once, and a short one room for four.
+
+The most seen: 1.4 bytes for a unit in the programs written against it, 1.0 in 200,000 generated ones.
+
+So the sum over all a run holds needs no limit of its own: each byte costs fuel when it is made, and none is given back. That makes it a bound on what is *made*. A long run that makes and drops many values runs out of fuel though it never holds much. To bound what is held alone, each release would have to be counted: a value would need to know its meter, in the code that drops it, which every program runs. Not done.
+
+What the bound does not hold:
+
+- **Without fuel** there is none for the sum, only for each value.
+- **Between runs.** Mesh variables and `Keep` slots stay when a budget is done. A host that starts a new one for each tick bounds each tick.
+- **A value inside others** is limited by what is allocated for it at a time, not by all it holds: a list of ten texts at the limit is no value over it. Compared, printed or returned by a tool it is measured whole. A host that writes out a wire's result itself should ask `compose_time::text_size` first: a small value that shares its parts can print as gigabytes.
+- **Types.** A failure that names the type of a record makes that type, and types stay for the life of the process ([bounded-compiling.md §1](bounded-compiling.md#1-where-it-stands)). One for each run, since nothing goes on after it.
+- **The program itself**: its code and, on its first run, the VM's translation of it.
+
+How much fuel a program spends under a value limit depends on how its calls run, on the flat stack or on frames, and on who else holds what it changes. For one program, input and mesh it is always the same.
+
+## 4. Results
+
+Measured on an i9-14900KF against 6d73e6a.
+
+- **L1: met by the counts, missed by the clock on two programs of 31.** No count of instructions, allocations or bytes rises on x86-64 (Cachegrind) or aarch64 (QEMU); `reload` falls by 0.7 % and six allocations, since a mesh keeps one table of functions where it had copies. The times of `bench/external` have a middle ratio of 1.00 in two sessions of 15 rounds. Over the 3 %: `b6_pure_dict_access` by 8 and 10 %, `f2_filter_table` by 10 % both times. Neither does more: `b6` runs 1 % fewer instructions, `f2` 0.1 % more. `b6` depends on where code is placed: built with 1, 4 and 32 codegen units it is at 0.96, 1.05 and 1.00. `f2` depends on where its values are on the heap: with 0 to 34 unused functions put before the program it is at 0.96 to 1.13, 0.99 in the middle.
+- **L2: met**, §3.
+- **L3: met.** 47 faults were planted, among them a charge left out of each kind of operation and an instruction done by the loop that has to count: each is caught by a test. Eleven were not at first, since a bound on memory does not show work that leaves nothing behind; hence the test of L5.
+- **L4: met.** 200,000 generated programs, half of them built without the compiler flags: with and without a value limit the same value, failure and mesh, each on the flat stack, on frames and as literal code. 200,000 more of the older test, which has no value limit.
+- **L5: met** for what §2 counts: `an_operation_is_paid_for_by_its_size` holds 24 operations to it.
+- **L6: met.** Tried at each of the first 200 units with nine ways to catch it. Before, a `Maybe` caught that the fuel was out. The next step ended the run all the same, but if there was none, the run completed.
+- **L7: to be seen in CI.** Kept small on devices: nothing is stored for each type, and a mesh has one table of functions where it had copies. With the compile-time budget of a device the frontend's and the core's tests give what they gave.
+
+What a value limit costs, over the 31 programs of `bench/external`, medians of nine rounds:
+
+| | Middle | Most |
+|---|---:|---:|
+| a work limit, beside none | 1.11 to 1.17 | 1.7 to 1.8 (`c4_text_tree`) |
+| a value limit too, beside a work limit | 1.05 to 1.08 | 8 to 10 (`d5_record_five`) |
+| both, beside none | 1.28 to 1.30 | 9 to 11 (`d5_record_five`) |
+
+Most programs lose little. Those that set the fields of records or put them together again lose much, since every such instruction leaves the loop: `d5_record_five` 8 to 10 times, `b6_pure_dict_access` 4 to 5, `b4_structured_read_write` 2.9, `b5_pure_conversions` 2.0, `e8_accounts` 1.8. A field that holds a number, set in a record nothing shares, need not count at all; the loop could do it. Not done: this piece was not about speed.
+
+Memory safety: Miri under Stacked and Tree Borrows, on the tests of the VM, the values, the meter, JSON and the shards, on 14 tests of the flat stack and of limits, and on 240 generated programs under each. Clean.
+
+## 5. Open
+
+- `Maybe` under a value limit. It needs messages that are counted and make no type.
+- A way for a host to say that a shard of its own counts.
+- Speed of records under a value limit, above.
