@@ -517,6 +517,14 @@ impl<K: ProbeKind> LeafShard for TextProbe<K> {
 
 // --- String.Trim, String.ToUpper, String.ToLower ---
 
+/// A text of at most `most` bytes for each of the input's is about to be made.
+/// Out of line: a run without a limit keeps its way short.
+#[cold]
+#[inline(never)]
+fn allocate_text(meter: &Meter, most: usize, input: &Var) -> Result<()> {
+  meter.allocate(most * input.as_str().map_or(0, str::len))
+}
+
 macro_rules! string_op {
   // `$most`: how many bytes one of the input's can become.
   ($op:ident, $name:literal, $summary:literal, $help:literal, most $most:literal, |$s:ident| $body:expr
@@ -534,7 +542,7 @@ macro_rules! string_op {
         one_of(input, STRING, Type::string())
       }
       fn meter(input: &Var, meter: &Meter) -> Result<()> {
-        meter.allocate($most * input.as_str().map_or(0, str::len))
+        allocate_text(meter, $most, input)
       }
       fn apply(input: &Var) -> Result<Var> {
         let $s: &str = input
