@@ -74,6 +74,43 @@ struct Registry {
   ids: HashMap<&'static TypeDesc, Type>,
   shapes: Vec<&'static [Arc<str>]>,
   shape_ids: HashMap<&'static [Arc<str>], Shape>,
+  /// Each description's [`Type::size`]; none on a device, which measures a
+  /// type when asked rather than keep four bytes for each for good.
+  sizes: Vec<u32>,
+}
+
+impl Registry {
+  fn add(&mut self, desc: TypeDesc) -> Type {
+    let ty = Type(u32::try_from(self.descs.len()).expect("too many types"));
+    let of = |t: &Type| {
+      if crate::SMALL {
+        0
+      } else {
+        self.sizes[t.0 as usize]
+      }
+    };
+    let size = match &desc {
+      TypeDesc::Seq(inner) => of(inner),
+      TypeDesc::Table(t) => t
+        .keys
+        .iter()
+        .map(|(_, t)| t)
+        .chain(&t.rest)
+        .map(of)
+        .fold(0, u32::saturating_add),
+      TypeDesc::Union(members) => members.iter().map(of).fold(0, u32::saturating_add),
+      _ => 0,
+    };
+    if !crate::SMALL {
+      self.sizes.push(size.saturating_add(1));
+    }
+    // Descriptions live for the process (the registry never frees them),
+    // so readers get a reference instead of a copy made under the lock.
+    let desc: &'static TypeDesc = Box::leak(Box::new(desc));
+    self.descs.push(desc);
+    self.ids.insert(desc, ty);
+    ty
+  }
 }
 
 /// The primitive descriptions, interned first and in this order, so their
@@ -100,11 +137,10 @@ impl Default for Registry {
       ids: HashMap::default(),
       shapes: Vec::new(),
       shape_ids: HashMap::default(),
+      sizes: Vec::new(),
     };
-    for (i, desc) in PRIMITIVES.iter().enumerate() {
-      let desc: &'static TypeDesc = Box::leak(Box::new(desc.clone()));
-      reg.descs.push(desc);
-      reg.ids.insert(desc, Type(i as u32));
+    for desc in &PRIMITIVES {
+      reg.add(desc.clone());
     }
     reg
   }
@@ -238,13 +274,38 @@ impl Type {
     if let Some(ty) = reg.ids.get(&desc) {
       return *ty;
     }
-    let ty = Type(u32::try_from(reg.descs.len()).expect("too many types"));
-    // Descriptions live for the process (the registry never frees them),
-    // so readers get a reference instead of a copy made under the lock.
-    let desc: &'static TypeDesc = Box::leak(Box::new(desc));
-    reg.descs.push(desc);
-    reg.ids.insert(desc, ty);
-    ty
+    reg.add(desc)
+  }
+
+  /// The type's size written out: itself and every type in it, one held
+  /// twice counted twice (saturating). What prints a type or compares two
+  /// takes time by it, so compose limits it
+  /// ([`crate::compose::MAX_TYPE_SIZE`]).
+  pub fn size(self) -> u32 {
+    if crate::SMALL {
+      return self.measured();
+    }
+    registry().read().expect("type registry poisoned").sizes[self.0 as usize]
+  }
+
+  /// `size`, by looking at every part, but no more of them than compose
+  /// allows.
+  fn measured(self) -> u32 {
+    let mut size = 0;
+    let mut left = vec![self];
+    while let Some(ty) = left.pop() {
+      size += 1;
+      if size > crate::compose::MAX_TYPE_SIZE {
+        break;
+      }
+      match ty.desc() {
+        TypeDesc::Seq(inner) => left.push(*inner),
+        TypeDesc::Table(t) => left.extend(t.keys.iter().map(|(_, t)| *t).chain(t.rest)),
+        TypeDesc::Union(members) => left.extend(members),
+        _ => {}
+      }
+    }
+    size
   }
 
   /// How many type descriptions the process has interned (they are never
@@ -380,6 +441,17 @@ impl Type {
   /// `value.type_of()`). An empty sequence fits every sequence type. A
   /// sequence or table held in several places is checked once per type.
   pub fn admits(self, value: &Var) -> bool {
+    // Most often a number asked of its own type, with nothing to look up.
+    let own = match value {
+      Var::Int(_) => Type::int(),
+      Var::Float(_) => Type::float(),
+      Var::Bool(_) => Type::bool(),
+      Var::String(_) => Type::string(),
+      _ => Type::never(),
+    };
+    if self == own && own != Type::never() {
+      return true;
+    }
     Admits::default().check(self, value)
   }
 
@@ -502,6 +574,9 @@ fn table_accepts(expected: &TableType, actual: &TableType) -> bool {
   keys_present && others_accepted && rest_accepted
 }
 
+/// The size of the largest type printed inside another; past it, `…`.
+const PRINTED_NESTED: u32 = 1024;
+
 /// Prints a nested type, parenthesizing a set so `[(Int | None)]` reads
 /// unambiguously.
 struct Nested(Type);
@@ -509,6 +584,9 @@ struct Nested(Type);
 impl fmt::Display for Nested {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self.0.desc() {
+      // Held several times, a type prints as often: a few lines of source
+      // make an error of a megabyte.
+      _ if self.0.size() > PRINTED_NESTED => f.write_str("…"),
       TypeDesc::Union(_) => write!(f, "({})", self.0),
       _ => write!(f, "{}", self.0),
     }
@@ -675,6 +753,20 @@ impl Admits {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_type_is_as_large_as_it_is_written_out() {
+    let mut ty = Type::fixed_table([("a", Type::int()), ("b", Type::seq(Type::string()))]);
+    assert_eq!((ty.size(), ty.measured()), (4, 4));
+    let either = Type::union([ty, Type::none()]);
+    assert_eq!((either.size(), either.measured()), (6, 6));
+    // Each holds the one before twice.
+    for _ in 0..40 {
+      ty = Type::fixed_table([("a", ty), ("b", ty)]);
+      let most = crate::compose::MAX_TYPE_SIZE + 1;
+      assert_eq!(ty.size().min(most), ty.measured());
+    }
+  }
 
   #[test]
   fn identical_descriptions_intern_to_the_same_handle() {

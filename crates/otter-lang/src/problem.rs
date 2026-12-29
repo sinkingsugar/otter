@@ -119,6 +119,9 @@ pub fn locate(d: &mut Diagnostic, source: &Source, span: Span) {
   d.column = Some(column);
 }
 
+/// The most characters of a source line a rendered diagnostic shows.
+const MAX_SHOWN: usize = 400;
+
 /// A diagnostic as human text: `file:line:column: error: message [code]`,
 /// the source line with a caret, and suggestions.
 pub fn render(d: &Diagnostic, source: &Source) -> String {
@@ -138,10 +141,19 @@ pub fn render(d: &Diagnostic, source: &Source) -> String {
     && let Some(text) = source.line(file, line)
   {
     let gutter = line.to_string();
+    // A line is shown whole unless it is long: a file of errors all on one
+    // line would print it once for each.
+    let skipped = (column as usize - 1).saturating_sub(MAX_SHOWN / 2);
+    let shown: String = text.chars().skip(skipped).take(MAX_SHOWN).collect();
+    let (skipped, text) = if text.len() <= MAX_SHOWN {
+      (0, text)
+    } else {
+      (skipped, shown.as_str())
+    };
     out.push_str(&format!("  {gutter} | {text}\n"));
     let pad: String = text
       .chars()
-      .take(column as usize - 1)
+      .take(column as usize - 1 - skipped)
       .map(|c| if c == '\t' { '\t' } else { ' ' })
       .collect();
     out.push_str(&format!("  {} | {pad}^\n", " ".repeat(gutter.len())));

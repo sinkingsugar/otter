@@ -444,6 +444,49 @@ impl Op {
     }
   }
 
+  /// Whether the instruction may run under a value limit
+  /// (docs/run-limits.md §2): what it allocates, copies and reads is of a
+  /// fixed size, or it charges the meter for it first. One nobody looked at
+  /// says `false`, and a wire with it is refused.
+  pub(crate) fn audited(&self) -> bool {
+    match self {
+      // Of a fixed size: a value is copied by counting a reference.
+      Op::Const(_)
+      | Op::Get(_)
+      | Op::Set(..)
+      | Op::Inc(_)
+      | Op::TakeSlot(..)
+      | Op::Pass
+      | Op::Jump(_)
+      | Op::JumpIfNot(_)
+      | Op::JumpIf(_)
+      | Op::LoopTest(..)
+      | Op::Arith(..)
+      | Op::Compare(..)
+      | Op::Clear(_)
+      | Op::IterLen(_)
+      | Op::Element(..)
+      | Op::EntryKey(_) => true,
+      // Charged, by what `vm::code::audit` says of its register code.
+      Op::SetSlot(..)
+      | Op::SetKey(_)
+      | Op::Take(..)
+      | Op::TakePath(_)
+      | Op::Push(_)
+      | Op::Append(_)
+      | Op::SeqMake(_)
+      | Op::TableMake(..)
+      | Op::Equal(..)
+      | Op::Assert(..)
+      | Op::Count
+      | Op::Rebuild(..) => true,
+      // Charged for the stack or the frames, and the slots to release.
+      Op::VmCall | Op::CallFlat => true,
+      // The shard's list decides (`compose_time::eligible`).
+      Op::Fallback | Op::Leaf(..) => true,
+    }
+  }
+
   pub(crate) fn get(binding: Binding) -> Self {
     Self::Get(binding)
   }

@@ -32,7 +32,7 @@ The translator knows at each point where the pipeline's value lies: in a slot, a
 
 Where the compiler can be told to, every instruction ends in its own jump to the next (`.cargo/config.toml`). Without the flags a build tells the fifteen commonest apart first, which LLVM copies on its own.
 
-**Fuel.** A limit counts composed instructions, whatever they were translated to: one unit each, and some work by size. A straight line is paid for when it is entered, and near the end the loop goes instruction by instruction, so a run stops at the exact unit ([runtime-recovery.md §7.3](runtime-recovery.md#73-how-fuel-is-charged)).
+**Fuel.** A limit counts composed instructions, whatever they were translated to: one unit each, and some work by size. A straight line is paid for when it is entered, and near the end the loop goes instruction by instruction, so a run stops at the exact unit ([runtime-recovery.md §7.3](runtime-recovery.md#73-how-fuel-is-charged)). With a limit on values too, whatever makes, copies or reads a value by its size leaves the loop and pays first ([run-limits.md](run-limits.md)).
 
 ## 4. Frames and the flat stack
 
@@ -60,6 +60,7 @@ The VM uses `unsafe` for its slots and its stack. Every block says what it relie
 - **Generated programs** (`otter-lang/tests/flat.rs`). A generator writes programs with functions, recursion, loops, records, tables, texts, failures and mesh variables. Each runs on the flat stack, on frames, and as *literal code*, and must give the same value, failure, mesh state and fuel, whole and cut short at points over its whole length. `FLAT_SEEDS=0..100000` runs more of them.
 - **The literal oracle.** `Mesh::set_literal_code` translates one instruction at a time with none of the shortcuts. It is simple enough to be read, and it is what the shortcuts are held against.
 - **Models.** Tables are held against a sorted map through every reader, in the orders that change their form; the work of keeping them in order is counted.
+- **An allocator that counts** (`otter-lang/tests/limits.rs`): under limits, greedy and generated programs hold no more than their fuel allows, and give what they give without. `LIMIT_SEEDS=0..100000` runs more.
 - **Planted faults.** For new code in the VM and the tables, faults are written in on purpose and the tests must notice. Those nothing noticed got a test, or an explanation in [runtime-recovery.md](runtime-recovery.md).
 - **Miri**, under both of its models of references, on the VM's and the values' tests and on generated programs.
 - **Gates** in CI: instructions and allocations per iteration, exact, on two architectures; the allocations of composing; the shape of the loop's machine code.

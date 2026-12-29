@@ -17,7 +17,10 @@
 //! `Mesh::tick_budgeted`): fuel, and a cancellation flag and deadline
 //! checked every [`INTERRUPT_EVERY`] units, so even a loop that never
 //! suspends can be stopped. It counts work only (no value limits, nothing
-//! charged by size); `Mesh::tick` never meters and is unchanged by it.
+//! charged by size) unless the host asks for them
+//! ([`RunBudget::limit_values`], docs/run-limits.md), as one that runs
+//! programs it does not trust must; `Mesh::tick` never meters and is
+//! unchanged by it.
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -39,8 +42,8 @@ pub const INTERRUPT_EVERY: u64 = 4096;
 /// that never suspend too.
 #[derive(Clone, Debug, Default)]
 pub struct Budget {
-  /// Engine dispatches and VM instructions, plus what native shards charge
-  /// (a unit per byte they allocate).
+  /// Engine dispatches and VM instructions, plus what native shards charge;
+  /// with [`RunBudget::limit_values`] also a unit for each byte allocated.
   pub fuel: Option<u64>,
   pub cancel: Option<crate::CancelToken>,
   pub deadline: Option<Instant>,
@@ -51,6 +54,7 @@ impl Budget {
   pub fn start(&self) -> RunBudget {
     RunBudget {
       meter: Meter::runtime(self),
+      counted: Default::default(),
     }
   }
 }
@@ -58,12 +62,65 @@ impl Budget {
 /// A run's meter: pass it to every `Mesh::tick_budgeted` of the run.
 pub struct RunBudget {
   pub(crate) meter: Meter,
+  /// Under a value limit, the wires found to reach only shards that count,
+  /// each with the mesh's revision it was looked at with.
+  counted: std::cell::RefCell<Vec<(std::sync::Arc<crate::CompiledWire>, u64)>>,
 }
 
 impl RunBudget {
   /// The fuel the run has spent.
   pub fn fuel_used(&self) -> u64 {
     self.meter.fuel_used()
+  }
+
+  /// Limits values too: none is made larger than `bytes`, nor compared or
+  /// printed, and each byte allocated costs a unit of fuel, before it is.
+  /// Fuel alone does not bound memory: a text doubled 40 times costs a few
+  /// hundred units. With both, all a run makes together is bounded by its
+  /// fuel, and so is what it holds (docs/run-limits.md §3): set `fuel` too.
+  ///
+  /// Only shards known to count what they allocate run under it (those `#( )`
+  /// may use, and `COUNTED`). An instance that reaches any other fails with
+  /// `uncounted-shard` instead of running;
+  /// [`Analysis::uncounted_shard`](crate::signature::Analysis::uncounted_shard)
+  /// names that shard beforehand.
+  pub fn limit_values(mut self, bytes: usize) -> RunBudget {
+    self.meter.limits.value_bytes = bytes;
+    self.meter.sizes = true;
+    self
+  }
+
+  /// Has every instruction that counts done in full, where the VM's loop
+  /// counts the simple cases by itself: the reference that is tested against,
+  /// which spends the same. Not a stable API.
+  #[doc(hidden)]
+  pub fn count_in_full(mut self) -> RunBudget {
+    self.meter.in_full = true;
+    self
+  }
+
+  /// Whether values are limited.
+  pub(crate) fn limits_values(&self) -> bool {
+    self.meter.sizes
+  }
+
+  /// A shard or instruction `wire` reaches that is not known to count what it
+  /// allocates, looked for with `look` once for each revision of the mesh.
+  pub(crate) fn uncounted(
+    &self,
+    wire: &std::sync::Arc<crate::CompiledWire>,
+    revision: u64,
+    look: impl FnOnce() -> Option<&'static str>,
+  ) -> Option<&'static str> {
+    let same = |(w, r): &(_, u64)| std::sync::Arc::ptr_eq(w, wire) && *r == revision;
+    if self.counted.borrow().iter().any(same) {
+      return None;
+    }
+    let found = look();
+    if found.is_none() {
+      self.counted.borrow_mut().push((wire.clone(), revision));
+    }
+    found
   }
 }
 
@@ -151,6 +208,14 @@ pub struct Meter {
   largest: Cell<usize>,
   /// A run-time budget's cancellation flag and deadline.
   interrupt: Option<Interrupt>,
+  /// Whether values are limited and charged by size: always in an
+  /// evaluation, in a budgeted run with [`RunBudget::limit_values`].
+  sizes: bool,
+  /// The VM's loop counts nothing by itself (`RunBudget::count_in_full`).
+  in_full: bool,
+  /// The most the flat stack took so far, which is paid for; 0 before the
+  /// run's first call there.
+  stack: Cell<usize>,
   /// The fuel past which `step` takes its slow path: the limit, or a
   /// budgeted run's next interrupt check if that comes first.
   stop: Cell<u64>,
@@ -174,6 +239,9 @@ impl Meter {
       depth: Cell::new(0),
       largest: Cell::new(0),
       interrupt: None,
+      sizes: true,
+      in_full: false,
+      stack: Cell::new(0),
       stop: Cell::new(limits.fuel),
       locating: false,
       pc: Cell::new(0),
@@ -181,14 +249,15 @@ impl Meter {
     }
   }
 
-  /// A run-time meter for a budgeted mesh: fuel and interruption only (its
-  /// `interrupt` is what marks it: value accounting is off).
+  /// A run-time meter for a budgeted mesh, which `interrupt` marks: fuel and
+  /// interruption only, until values are limited too.
   pub(crate) fn runtime(budget: &Budget) -> Meter {
     Meter {
       interrupt: Some(Interrupt {
         cancel: budget.cancel.clone(),
         deadline: budget.deadline,
       }),
+      sizes: false,
       stop: Cell::new(INTERRUPT_EVERY.min(budget.fuel.unwrap_or(u64::MAX))),
       ..Meter::new(EvalLimits {
         fuel: budget.fuel.unwrap_or(u64::MAX),
@@ -225,6 +294,12 @@ impl Meter {
 
   pub(crate) fn limits(&self) -> &EvalLimits {
     &self.limits
+  }
+
+  /// Whether the VM's loop may count the simple cases by itself: in a run that
+  /// limits values. An evaluation also records the largest value.
+  pub(crate) fn counts_in_loop(&self) -> bool {
+    self.sizes && self.interrupt.is_some() && !self.in_full
   }
 
   /// Spends `units` of fuel; past the budget, every further charge fails
@@ -309,6 +384,27 @@ impl Meter {
     self.interrupt.is_some()
   }
 
+  /// Whether values are limited and charged by size.
+  #[inline]
+  pub(crate) fn sizes(&self) -> bool {
+    self.sizes
+  }
+
+  /// Whether an error is the end of the run this meters, which nothing in it
+  /// may catch: a limit reached, its deadline, or its cancellation.
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn ended_by(&self, err: &Error) -> bool {
+    match err {
+      Error::Cancelled => self.interrupted().is_err(),
+      Error::Diagnostic(d) => matches!(
+        d.code,
+        "out-of-fuel" | "value-limit" | "uncounted-shard" | "expansion-budget"
+      ),
+      _ => false,
+    }
+  }
+
   fn interrupted(&self) -> Result<()> {
     if let Some(interrupt) = &self.interrupt
       && (interrupt.cancel.as_ref().is_some_and(|c| c.is_cancelled())
@@ -336,9 +432,9 @@ impl Meter {
   /// `bytes` are about to be allocated for a value: they must be within the
   /// value limit, and the allocation is charged a unit per byte.
   pub fn allocate(&self, bytes: usize) -> Result<()> {
-    // A run-time budget (it has an interrupt) counts work, not values: no
-    // value limits, nothing walked or charged by size.
-    if self.interrupt.is_some() {
+    // A run-time budget without a value limit counts work, not values:
+    // nothing is walked or charged by size.
+    if !self.sizes {
       return Ok(());
     }
     self.admit(bytes)?;
@@ -348,11 +444,11 @@ impl Meter {
   /// A value grows to `bytes` in place (amortized, nothing copied): only
   /// the value limit applies. The caller charges the work it does.
   pub fn admit(&self, bytes: usize) -> Result<()> {
-    if self.interrupt.is_some() {
+    if !self.sizes {
       return Ok(());
     }
     if bytes > self.limits.value_bytes {
-      return Err(budget(format!(
+      return Err(self.too_large(format!(
         "a value would grow past the value limit of {} bytes",
         self.limits.value_bytes
       )));
@@ -362,11 +458,11 @@ impl Meter {
   }
 
   /// A value grows by `added` bytes to `whole`: in place, or, when something
-  /// else holds it (`shared`), in a copy of all of it. At run time only what
-  /// is added counts either way, so that what a program spends does not
-  /// depend on who else holds its values.
+  /// else holds it (`shared`), in a copy of all of it. Without a value limit
+  /// only what is added counts either way, so that what a program spends does
+  /// not depend on who else holds its values.
   pub fn grow(&self, whole: usize, added: usize, shared: bool) -> Result<()> {
-    if shared && self.interrupt.is_none() {
+    if shared && self.sizes {
       return self.allocate(whole);
     }
     self.admit(whole)?;
@@ -377,24 +473,53 @@ impl Meter {
   /// with an early exit, it must be within the value limit, and the read is
   /// charged by its size. Returns the size.
   pub fn traverse(&self, value: &Var) -> Result<usize> {
-    if self.interrupt.is_some() {
+    if !self.sizes {
       return Ok(0);
     }
-    let Some(bytes) = text_size(value, self.limits.value_bytes) else {
-      return Err(budget(format!(
-        "a value to compare or print is larger than the value limit of {} bytes",
-        self.limits.value_bytes
-      )));
+    let cap = self.most_to_read(TRAVERSAL_BYTES);
+    let Some(bytes) = text_size(value, cap) else {
+      return Err(self.read_past(cap, TRAVERSAL_BYTES));
     };
     self.charge((bytes / TRAVERSAL_BYTES + 1) as u64)?;
     Ok(bytes)
+  }
+
+  /// How many bytes of a value may be looked at, at a unit for `each`: up to
+  /// the value limit, and no more than the fuel left pays for.
+  pub(crate) fn most_to_read(&self, each: usize) -> usize {
+    let left = self.limits.fuel.saturating_sub(self.fuel.get());
+    let paid = usize::try_from(left).unwrap_or(usize::MAX);
+    self.limits.value_bytes.min(paid.saturating_mul(each))
+  }
+
+  /// A value was more than `cap`, which `most_to_read` gave.
+  #[cold]
+  pub(crate) fn read_past(&self, cap: usize, each: usize) -> Error {
+    if cap < self.limits.value_bytes {
+      let units = (cap / each) as u64;
+      if let Err(err) = self.charge(units.saturating_add(1)) {
+        return err;
+      }
+    }
+    self.too_large(format!(
+      "a value to compare or print is larger than the value limit of {} bytes",
+      self.limits.value_bytes
+    ))
+  }
+
+  /// A value nests too many levels (`nest`).
+  #[cold]
+  pub(crate) fn too_deep(&self) -> Error {
+    self.too_large(format!(
+      "a value would nest deeper than {VALUE_DEPTH} levels"
+    ))
   }
 
   /// `value` is about to become an element of a new or grown sequence or
   /// table: it must nest less than [`VALUE_DEPTH`] levels. Measured with an
   /// early exit at that depth, and charged a unit per element read.
   pub fn nest(&self, value: &Var) -> Result<()> {
-    if self.interrupt.is_some() {
+    if !self.sizes {
       return Ok(());
     }
     // A widely shared value can hold far more elements than memory: the
@@ -409,13 +534,72 @@ impl Meter {
       }
       if level >= VALUE_DEPTH {
         self.charge(nodes)?;
-        return Err(budget(format!(
-          "a value would nest deeper than {VALUE_DEPTH} levels"
-        )));
+        return Err(self.too_deep());
       }
       walk.enter(v);
     }
     self.charge(nodes)
+  }
+
+  /// Bytes read through: a table's key, which is hashed or compared.
+  pub fn read(&self, bytes: usize) -> Result<()> {
+    if !self.sizes || bytes < TRAVERSAL_BYTES {
+      return Ok(());
+    }
+    self.charge((bytes / TRAVERSAL_BYTES) as u64)
+  }
+
+  /// `read`, of a value that is a key if it is a text.
+  pub(crate) fn key(&self, key: &Var) -> Result<()> {
+    self.read(key.as_str().map_or(0, str::len))
+  }
+
+  /// A frame of `bytes` was built for a call site or a passed block, which
+  /// keeps it for its next entry. It is charged as an allocation; it is no
+  /// value, so the value limit does not apply.
+  pub(crate) fn frame(&self, bytes: usize) -> Result<()> {
+    if !self.sizes {
+      return Ok(());
+    }
+    self.charge(bytes as u64)
+  }
+
+  /// The run starts on a flat stack of `bytes`, the same for every run.
+  pub(crate) fn starts_flat_stack(&self, bytes: usize) {
+    self.stack.set(bytes);
+  }
+
+  /// The flat stack is about to take `bytes`: paid for as far as it did not
+  /// take as much before.
+  pub(crate) fn flat_stack(&self, bytes: usize) -> Result<()> {
+    let paid = self.stack.get();
+    if !self.sizes || bytes <= paid {
+      return Ok(());
+    }
+    self.charge((bytes - paid) as u64)?;
+    self.stack.set(bytes);
+    Ok(())
+  }
+
+  /// Whether the run has used the flat stack.
+  pub(crate) fn used_flat_stack(&self) -> bool {
+    self.stack.get() > 0
+  }
+
+  /// What a call of a body with `slots` to release costs beyond the
+  /// instruction: a unit for 16, so none for an ordinary body.
+  pub(crate) fn releases(&self, slots: usize) -> u64 {
+    if self.sizes { slots as u64 / 16 } else { 0 }
+  }
+
+  /// A value over a limit: an activation error in a run, a compose error in
+  /// an evaluation.
+  #[cold]
+  fn too_large(&self, message: String) -> Error {
+    if self.interrupt.is_none() {
+      return budget(message);
+    }
+    stop("value-limit", message)
   }
 
   /// Records a call depth reached.
@@ -436,11 +620,33 @@ impl Meter {
 /// A run-time budget's fuel spent: an `out-of-fuel` activation diagnostic.
 #[cold]
 fn out_of_fuel(fuel: u64) -> Error {
+  stop(
+    "out-of-fuel",
+    format!("the run ran out of fuel (budget {fuel})"),
+  )
+}
+
+/// An instance that may not run under a value limit, since it reaches `shard`.
+#[cold]
+pub(crate) fn uncounted(shard: &str) -> Error {
+  let why = match shard {
+    "Maybe" => "it logs the error it catches, unless `silent: true`",
+    _ => "it is not known to count what it allocates",
+  };
+  stop(
+    "uncounted-shard",
+    format!("{shard} may not run under a value limit: {why}"),
+  )
+}
+
+/// A limit of a budgeted run, by its code ([`ends_run`]).
+#[cold]
+fn stop(code: &'static str, message: String) -> Error {
   Error::Diagnostic(Box::new(Diagnostic::new(
     Phase::Activate,
     "activation-error",
-    "out-of-fuel",
-    format!("the run ran out of fuel (budget {fuel})"),
+    code,
+    message,
   )))
 }
 
@@ -464,18 +670,6 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
   let mut walk = Walk::new(value);
   while let Some((v, _)) = walk.next() {
     size += match v {
-      Var::None | Var::Bool(_) => 5,
-      Var::Int(_) => 20,
-      // The longest shortest form of an f64, exponent included.
-      Var::Float(_) => 32,
-      Var::Float2(_) => 8 + 2 * 33,
-      Var::Float3(_) => 8 + 3 * 33,
-      Var::Float4(_) => 8 + 4 * 33,
-      Var::String(s) => s.len(),
-      // `@bytes(`, two digits a byte, `)`.
-      Var::Bytes(b) => 8 + 2 * b.len(),
-      // `Type.Name#id`, a 20-digit id at most.
-      Var::Object(o) => o.object_type().name.len() + 21,
       Var::Seq(items) => 2 + items.len(),
       Var::Table(table) => {
         let mut keys = 2;
@@ -487,6 +681,7 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
         }
         keys
       }
+      v => flat_size(v).expect("nothing in it"),
     };
     if size > cap {
       return None;
@@ -494,6 +689,60 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
     walk.enter(v);
   }
   Some(size)
+}
+
+/// `text_size` of a value that holds no others; `None` of a sequence or a
+/// table.
+#[inline]
+pub(crate) fn flat_size(value: &Var) -> Option<usize> {
+  Some(match value {
+    Var::None | Var::Bool(_) => 5,
+    Var::Int(_) => 20,
+    // The longest shortest form of an f64, exponent included.
+    Var::Float(_) => 32,
+    Var::Float2(_) => 8 + 2 * 33,
+    Var::Float3(_) => 8 + 3 * 33,
+    Var::Float4(_) => 8 + 4 * 33,
+    Var::String(s) => s.len(),
+    // `@bytes(`, two digits a byte, `)`.
+    Var::Bytes(b) => 8 + 2 * b.len(),
+    // `Type.Name#id`, a 20-digit id at most.
+    Var::Object(o) => o.object_type().name.len() + 21,
+    Var::Seq(_) | Var::Table(_) => return None,
+  })
+}
+
+/// How long [`Var::text`] is, exactly; `None` when it is more than `cap`. A
+/// value is walked for it as far as one of `cap` bytes may have parts: each
+/// takes at most 32 bytes in `text_size`'s reckoning for one that it is.
+pub fn text_length(value: &Var, cap: usize) -> Option<usize> {
+  text_size(value, cap.saturating_mul(32))?;
+  let mut length = 0usize;
+  let mut one = String::new();
+  let mut walk = Walk::new(value);
+  while let Some((v, _)) = walk.next() {
+    // Brackets, and what is between two elements.
+    let around = |parts: usize| 2 + parts.saturating_sub(1);
+    length += match v {
+      Var::String(text) => text.len(),
+      Var::Bytes(bytes) => "@bytes()".len() + 2 * bytes.len(),
+      Var::Seq(items) => around(items.len()),
+      Var::Table(table) => {
+        let keys = table.keys().map(|key| key.len() + ": ".len());
+        around(table.len()) + keys.sum::<usize>()
+      }
+      other => {
+        one.clear();
+        crate::var::write_text(other, &mut one);
+        one.len()
+      }
+    };
+    if length > cap {
+      return None;
+    }
+    walk.enter(v);
+  }
+  Some(length)
 }
 
 /// A depth-first walk over a value that keeps one iterator per level open,
@@ -700,6 +949,67 @@ pub fn eligible(ty: &ShardType) -> bool {
     .is_ok_and(|i| sorted[i].1 == ty.desc.version)
 }
 
+/// The shards a run under a value limit may reach beyond [`SAFE`], audited in
+/// the same way: `#( )` leaves them out for another reason (they have no
+/// value to give, keep state, wait, or read the clock), or did not have them
+/// before they counted.
+///
+/// Not here, so refused: `Log` and `Msg` (the host's log grows), `Spawn` and
+/// what goes with it, `Remove`, the dates, and every shard of another crate.
+/// `Maybe` is refused unless it is `silent`, for its log (`does_not_count`).
+static COUNTED: &[(&ShardType, u32)] = {
+  use crate::shards::{text, values, *};
+  &[
+    // Constant work.
+    (&KEEP, 1),
+    (&ONCE, 1),
+    // The messages of failures are of a fixed size, but for `Fail`'s, which
+    // it charges; making one a value is charged.
+    (&MAYBE, 1),
+    (&RETURN, 1),
+    (&PAUSE, 1),
+    (&values::STOP, 1),
+    (&values::TIME_NOW, 1),
+    (&values::TIME_EPOCH, 1),
+    (&values::TIME_EPOCH_MS, 1),
+    (&text::TO_LEB128, 1),
+    (&text::FROM_LEB128, 1),
+    (&text::FAIL, 1),
+    // Charged by size.
+    (&text::STRING_JOIN, 1),
+    (&text::STRING_SPLIT, 1),
+    (&text::STRING_REPLACE, 1),
+    (&text::STRING_CONTAINS, 1),
+    (&text::STRING_STARTS, 1),
+    (&text::STRING_ENDS, 1),
+    (&text::STRING_TRIM, 1),
+    (&text::STRING_TO_UPPER, 1),
+    (&text::STRING_TO_LOWER, 1),
+    (&text::STRING_ENCODE_URI, 1),
+    (&text::STRING_DECODE_URI, 1),
+    (&text::SLICE, 1),
+    (&text::BYTES_JOIN, 1),
+    (&text::TO_BASE64, 1),
+    (&text::FROM_BASE64, 1),
+    (&text::TO_JSON, 1),
+    (&text::FROM_JSON, 1),
+    (&text::IS_INT, 1),
+    (&text::IS_FLOAT, 1),
+    (&text::IS_BOOL, 1),
+    (&text::IS_STRING, 1),
+    (&text::IS_BYTES, 1),
+    (&text::IS_SEQ, 1),
+    (&text::IS_TABLE, 1),
+    (&text::SORT, 1),
+  ]
+};
+
+/// Whether a shard type that is not [`eligible`] may run under a value limit.
+pub(crate) fn counted_at_run_time(ty: &ShardType) -> bool {
+  let mut counted = COUNTED.iter();
+  counted.any(|(t, version)| std::ptr::eq(*t, ty) && *version == ty.desc.version)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -764,6 +1074,83 @@ mod tests {
     assert_eq!(d.code, "expansion-budget");
   }
 
+  /// The limits of an evaluation end it as those of a run do: by the codes both
+  /// have. (Nothing in one can catch an error today: `Maybe` is not on `SAFE`,
+  /// and a host's composite never is.)
+  #[test]
+  fn an_evaluation_is_ended_by_its_limits() {
+    let evaluation = Meter::new(EvalLimits {
+      fuel: 1000,
+      value_bytes: 100,
+      ..EvalLimits::default()
+    });
+    let mut deep = Var::None;
+    for _ in 0..VALUE_DEPTH {
+      deep = Var::seq(vec![deep]);
+    }
+    for ended in [
+      evaluation.allocate(101),
+      evaluation.nest(&deep),
+      evaluation.charge(1001),
+    ] {
+      assert!(evaluation.ended_by(&ended.expect_err("over the limit")));
+    }
+    assert!(!evaluation.ended_by(&Error::Activation("no".into())));
+    assert!(!eligible(&crate::shards::MAYBE));
+  }
+
+  /// What is measured is what is written, to the byte, and nothing is cut off
+  /// one byte early or late.
+  #[test]
+  fn lengths_are_those_of_what_is_written() {
+    let scalars = [
+      Var::None,
+      Var::Bool(true),
+      Var::Bool(false),
+      Var::Int(i64::MIN),
+      Var::Int(7),
+      Var::Float(0.1),
+      Var::Float(-2.0),
+      Var::Float(1e300),
+      Var::Float(5e-324),
+      Var::float2(0.1, 2.0),
+      Var::float3(1.0, 2.5, 1.0e-45),
+      Var::float4(f32::MIN, 0.0, -0.0, 3.0),
+      Var::string(""),
+      Var::string("a\"b\\c\n\r\t\u{0}\u{1f}\u{7f}é日\u{10ffff}"),
+    ];
+    let mut values = scalars.to_vec();
+    values.push(Var::seq(vec![]));
+    values.push(Var::seq(scalars.to_vec()));
+    values.push(Var::table(Vec::<(&str, Var)>::new()));
+    values.push(Var::table([
+      ("k \n\u{1}é", Var::seq(scalars.to_vec())),
+      ("", Var::Int(1)),
+    ]));
+    values.push(Var::seq(vec![Var::seq(vec![values[17].clone()]); 3]));
+    let without_json = [Var::Float(f64::NAN), Var::bytes(b"\x00\xff")];
+    for value in values.iter().chain(&without_json) {
+      let text = value.text();
+      assert_eq!(text_length(value, text.len()), Some(text.len()), "{text}");
+      if !text.is_empty() {
+        assert_eq!(text_length(value, text.len() - 1), None, "{text}");
+      }
+      for indent in [0, 1, 3] {
+        let written = match indent {
+          0 => crate::json::write(value),
+          indent => crate::json::write_pretty(value, indent),
+        };
+        let Ok(written) = written else {
+          assert!(crate::json::length(value, indent, usize::MAX).is_err());
+          continue;
+        };
+        let length = |cap| crate::json::length(value, indent, cap);
+        assert_eq!(length(written.len()), Ok(Some(written.len())), "{written}");
+        assert_eq!(length(written.len() - 1), Ok(None), "{written}");
+      }
+    }
+  }
+
   #[test]
   fn walks_hold_one_iterator_per_level() {
     // Three levels of 1000 elements: a walk that queued the waiting
@@ -792,9 +1179,14 @@ mod tests {
 
   #[test]
   fn the_safe_list_names_catalog_shards_at_their_versions() {
-    for (ty, version) in SAFE {
+    for (ty, version) in SAFE.iter().chain(COUNTED) {
       assert_eq!(ty.desc.version, *version, "{} was not audited", ty.name());
     }
+    for (ty, _) in COUNTED {
+      assert!(!eligible(ty) && counted_at_run_time(ty), "{}", ty.name());
+    }
+    let log = &crate::shards::values::LOG;
+    assert!(!eligible(log) && !counted_at_run_time(log));
     assert!(!eligible(&crate::shards::KEEP));
     assert!(!eligible(&crate::shards::values::LOG));
     assert!(eligible(&crate::shards::CONST));

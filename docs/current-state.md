@@ -12,6 +12,8 @@ Priorities as of 2026-10-11 are in [host-requirements.md §7](host-requirements.
 
 **Register VM: ready to land** (2026-12-28, branch `integration`; [architecture.md](architecture.md) for what it is, [runtime-recovery.md](runtime-recovery.md) §7 and §8 for bars, results, misses and gates, [embedding.md §8](embedding.md#8-moving-to-the-register-vm-december-2026) for hosts, [benchmarks.md](benchmarks.md) for times). It replaces the two-tier accumulator VM: a flow's instructions are translated into 16-byte register instructions when it first runs, and one loop runs them on engine frames and, for calls that cannot suspend, on a flat stack. With it: `value | Update(t key)`, open tables with a hash index, `String.ByteLength`. What waits for the maintainer: how to land it (one history or a few commits), and the baselines, below.
 
+**Limits of a run: on branch `run-limits`** (2026-12-29; [run-limits.md](run-limits.md) for bars, what counts, the bound and its results). A limit on values beside the one on work (`RunBudget::limit_values`, `CallOptions::value_bytes`), off by default; nothing in a program catches the end of a budgeted run; a function that calls itself runs on a mesh that did not compile it, so in tools; `Maybe(silent: true)` is no I/O, and may run under a value limit; four ways in which compiling grew without a bound end (`type-too-large`, `too-many-input-types`), which is not bounded compiling. A tool's top-level code runs under the limits of `#( )`. Two reviews, their findings fixed and verified (`.agent-handoffs/`, dated 2026-12-29); the maintainer accepted the growth of the metered loop in hot-asm and of the firmware ([§4](run-limits.md#4-results)).
+
 **Track A1: done** (merged 2026-10-11, PR #8; reviewed commits tagged `review/objects`): objects (`Var::Object`, typed by name, never a constant by any parameter path), object types in catalogs, mesh services, guards in control `State`, the cancellation rules; `run` unchanged by objects; one approved exception, the reload cycle +0.03% on aarch64 (compose-time object checks).
 
 **Host I/O: done** (2026-10-17, PR #9): log lines streamed to the host as they are written (`Sink::stream`, `Session::set_log_sink`; `Log` and `Msg` lines carry the instance that wrote them), and defaults for script arguments (`@const(... ignore-redefined: true)`).
@@ -153,8 +155,8 @@ Everything known to be open stands here once, with its reason. The first is wher
 
 **Bounds**
 
-7. **Compiling source nobody trusts** ([bounded-compiling.md](bounded-compiling.md), decided, §8). Ten kinds of source break the bar today. It includes giving back types: the registry never frees any (a reload that brings a new record shape leaves two shapes and two types), and an error message that names a value's type makes one that stays (99 MB after 400,000 caught errors). The compose cache is unbounded too.
-8. **Limits on the size of values** at run time, directly after it and before any host runs strangers' programs. Fuel does not see the size of what `Sort` or `ToJson` work on, and a single unit can copy a large table.
+7. **Compiling source nobody trusts** ([bounded-compiling.md](bounded-compiling.md), decided, §8). Ten kinds of source break the bar today. It includes giving back types: the registry never frees any (a reload that brings a new record shape leaves two shapes and two types). The compose cache is unbounded too.
+8. **Limits on the size of values** are there ([run-limits.md](run-limits.md)). Open: a way for a host's shard to say that it counts, and speed where records go into records (1.5 times as slow as with a work limit alone, at worst).
 9. **Saved waits** ([runtime-recovery.md §4](runtime-recovery.md#4-saved-waits)): not begun. A flat call is never live while a wire waits, so nothing in the new VM stands in the way.
 
 **Checks**

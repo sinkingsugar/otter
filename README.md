@@ -107,8 +107,7 @@ Milliseconds, warm, on one x86-64 core; less is better. These are interpreters, 
 
 ## Not there yet
 
-- **Strangers' source.** A run can be bounded; compiling cannot yet. A source of a few kilobytes can be written that takes seconds and gigabytes to compile. Do not compile source from people you do not trust.
-- **The size of values** a run makes is not limited, only its work.
+- **Strangers' source.** A run can be bounded, its work and [its values](docs/run-limits.md); compiling cannot yet. A source of a few kilobytes can be written that takes seconds and gigabytes to compile. Do not compile source from people you do not trust.
 - **A wait does not survive the process.** It cannot be saved and taken up later.
 - No releases, no stable interface yet, no debugger or editor plug-in.
 

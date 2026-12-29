@@ -292,10 +292,11 @@ pub(crate) fn keep_plan(old: &CompiledFunction, new: &CompiledFunction) -> KeepP
   // Native shard state inside the body (and nested components) declares no
   // compatibility contract yet, so it restarts with the body; say so when
   // the old body held any beyond its Keep slots.
-  let keeps_only = old.flow.analysis.occurrences.iter().all(|o| {
-    o.lifetime != crate::signature::Lifetime::Stateful
-      || matches!(o.path.last(), Some(PathStep::Shard { name, .. }) if name == "Keep")
+  let other = old.flow.analysis.occurrences.first(|_, lifetime, at| {
+    lifetime == crate::signature::Lifetime::Stateful
+      && !matches!(at, Some(PathStep::Shard { name, .. }) if name == "Keep")
   });
+  let keeps_only = other.is_none();
   if !keeps_only {
     plan.reset.push(format!("{name} (native state)"));
   }

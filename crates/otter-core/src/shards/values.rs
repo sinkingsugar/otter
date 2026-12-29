@@ -593,7 +593,8 @@ impl LeafShard for ParseInt {
     match i64::from_str_radix(s.trim(), *base) {
       Ok(i) => Ok(Flow::Next(Var::Int(i))),
       Err(_) => Err(Error::Activation(format!(
-        "ParseInt: {s:?} is not an Int in base {base}"
+        "ParseInt: {} is not an Int in base {base}",
+        quoted(s)
       ))),
     }
   }
@@ -616,6 +617,19 @@ pub trait PureOp: 'static {
   fn meter(_input: &Var, _meter: &Meter) -> Result<()> {
     Ok(())
   }
+}
+
+/// A sequence's elements or a table's entries, charged as the work of looking
+/// at each.
+pub(crate) fn meter_elements(input: &Var, meter: &Meter) -> Result<()> {
+  if !meter.sizes() {
+    return Ok(());
+  }
+  meter.charge(match input {
+    Var::Seq(items) => items.len(),
+    Var::Table(table) => table.len(),
+    _ => 0,
+  } as u64)
 }
 
 /// A string's bytes, charged as the work of reading it through.
@@ -698,6 +712,200 @@ pub(crate) fn one_of(
     Ok(out)
   } else {
     Err(accepted)
+  }
+}
+
+/// How much of a value a message shows, in characters. What a message holds is
+/// of a fixed size for it: a failure may be caught, and the next one made.
+const SHOWN: usize = 200;
+
+/// The start of a long text.
+fn start_of(text: &str) -> Option<&str> {
+  let (end, _) = text.char_indices().nth(SHOWN)?;
+  Some(&text[..end])
+}
+
+/// A text for a message, in quotes; the start of a long one.
+#[cold]
+pub(crate) fn quoted(text: &str) -> String {
+  match start_of(text) {
+    None => format!("{text:?}"),
+    Some(start) => format!("{start:?}… ({} bytes)", text.len()),
+  }
+}
+
+/// A text for a message as it is; the start of a long one.
+#[cold]
+pub(crate) fn cut(text: &str) -> String {
+  match start_of(text) {
+    None => text.into(),
+    Some(start) => format!("{start}… ({} bytes)", text.len()),
+  }
+}
+
+/// A value for a message; the start of a long one.
+#[cold]
+pub(crate) fn shown(value: &Var) -> String {
+  match value {
+    // Not copied first.
+    Var::String(text) => cut(text),
+    value => cut(&value.to_string()),
+  }
+}
+
+/// A value's type for a message, as `Type` prints it. No type is made for
+/// it: types stay for the life of the process, and a failure that is caught
+/// in a loop would leave one each time. Of a value with many parts, the first
+/// hundred are looked at, and `…` stands for the others.
+#[cold]
+pub(crate) fn type_shown(value: &Var) -> String {
+  let mut left = 100;
+  let mut text = String::new();
+  Said::of(value, &mut left).write(&mut text);
+  match start_of(&text) {
+    None => text,
+    Some(start) => format!("{start}…"),
+  }
+}
+
+/// What a type is, by itself. Ordered as types are in a union
+/// (`types::structural_cmp`).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Said {
+  Any,
+  Bool,
+  Int,
+  Float,
+  Float2,
+  Float3,
+  Float4,
+  String,
+  Seq(Box<Said>),
+  Table(Vec<(Arc<str>, Said)>),
+  Union(Vec<Said>),
+  None,
+  Bytes,
+  Object(&'static str),
+  /// Parts not looked at.
+  More,
+}
+
+impl Said {
+  fn of(value: &Var, left: &mut usize) -> Said {
+    if *left == 0 {
+      return Said::More;
+    }
+    *left -= 1;
+    match value {
+      Var::None => Said::None,
+      Var::Bool(_) => Said::Bool,
+      Var::Int(_) => Said::Int,
+      Var::Float(_) => Said::Float,
+      Var::Float2(_) => Said::Float2,
+      Var::Float3(_) => Said::Float3,
+      Var::Float4(_) => Said::Float4,
+      Var::String(_) => Said::String,
+      Var::Bytes(_) => Said::Bytes,
+      Var::Object(o) => Said::Object(o.object_type().name),
+      Var::Seq(items) => {
+        let mut members = Vec::new();
+        for item in items.iter() {
+          let member = Said::of(item, left);
+          let done = member == Said::More;
+          if !members.contains(&member) {
+            members.push(member);
+          }
+          if done {
+            break;
+          }
+        }
+        members.sort();
+        Said::Seq(Box::new(match members.len() {
+          0 => Said::Any,
+          1 => members.remove(0),
+          _ => Said::Union(members),
+        }))
+      }
+      Var::Table(table) => {
+        let mut entries = Vec::new();
+        for i in 0..table.len() {
+          let (Some(key), Some(value)) = (table.key_at(i), table.slot(i)) else {
+            break;
+          };
+          let member = Said::of(value, left);
+          let done = member == Said::More;
+          entries.push((key.clone(), member));
+          if done {
+            break;
+          }
+        }
+        Said::Table(entries)
+      }
+    }
+  }
+
+  fn write(&self, out: &mut String) {
+    // No more is shown.
+    if out.len() > 4 * SHOWN {
+      return;
+    }
+    match self {
+      Said::Any => out.push_str("Any"),
+      Said::Bool => out.push_str("Bool"),
+      Said::Int => out.push_str("Int"),
+      Said::Float => out.push_str("Float"),
+      Said::Float2 => out.push_str("Float2"),
+      Said::Float3 => out.push_str("Float3"),
+      Said::Float4 => out.push_str("Float4"),
+      Said::String => out.push_str("String"),
+      Said::None => out.push_str("None"),
+      Said::Bytes => out.push_str("Bytes"),
+      Said::Object(name) => out.push_str(name),
+      Said::More => out.push('…'),
+      Said::Seq(inner) => {
+        out.push('[');
+        inner.nested(out);
+        out.push(']');
+      }
+      Said::Table(entries) => {
+        out.push('{');
+        for (i, (key, value)) in entries.iter().enumerate() {
+          if i > 0 {
+            out.push(' ');
+          }
+          if *value == Said::More {
+            out.push('…');
+            break;
+          }
+          match start_of(key) {
+            None => out.push_str(&crate::types::key_text(key)),
+            Some(start) => out.push_str(start),
+          }
+          out.push_str(": ");
+          value.nested(out);
+        }
+        out.push('}');
+      }
+      Said::Union(members) => {
+        for (i, member) in members.iter().enumerate() {
+          if i > 0 {
+            out.push_str(" | ");
+          }
+          member.nested(out);
+        }
+      }
+    }
+  }
+
+  fn nested(&self, out: &mut String) {
+    let union = matches!(self, Said::Union(_));
+    if union {
+      out.push('(');
+    }
+    self.write(out);
+    if union {
+      out.push(')');
+    }
   }
 }
 
@@ -1055,7 +1263,7 @@ impl PureOp for ToIntOp {
       Var::Bool(b) => i64::from(*b),
       Var::String(s) => match decimal(s).or_else(|| s.trim().parse().ok()) {
         Some(i) => i,
-        None => return Err(fail("ToInt", &format!("{s:?} is not an Int"))),
+        None => return Err(fail("ToInt", &format!("{} is not an Int", quoted(s)))),
       },
       _ => return Err(fail("ToInt", "input type mismatch")),
     }))
@@ -1084,7 +1292,7 @@ impl PureOp for ToFloatOp {
       Var::Bool(b) => f64::from(u8::from(*b)),
       Var::String(s) => match float_of(s) {
         Some(f) => f,
-        None => return Err(fail("ToFloat", &format!("{s:?} is not a Float"))),
+        None => return Err(fail("ToFloat", &format!("{} is not a Float", quoted(s)))),
       },
       _ => return Err(fail("ToFloat", "input type mismatch")),
     }))
@@ -1112,7 +1320,7 @@ impl PureOp for ParseFloatOp {
     match input {
       Var::String(s) => match float_of(s) {
         Some(f) => Ok(Var::Float(f)),
-        None => Err(fail("ParseFloat", &format!("{s:?} is not a Float"))),
+        None => Err(fail("ParseFloat", &format!("{} is not a Float", quoted(s)))),
       },
       _ => Err(fail("ParseFloat", "input is not a string")),
     }
@@ -1154,6 +1362,8 @@ impl PureOp for ToHexOp {
   }
   fn meter(input: &Var, meter: &Meter) -> Result<()> {
     match input {
+      // `0x` and its digits.
+      Var::Int(i) => meter.allocate(2 + (64 - i.leading_zeros()).max(1).div_ceil(4) as usize),
       Var::String(s) => meter.allocate(2 * s.len()),
       Var::Bytes(b) => meter.allocate(2 * b.len()),
       _ => Ok(()),
@@ -1406,7 +1616,7 @@ impl<K: ExpectKind> Narrowing for Expect<K> {
   fn reject(input: &Var) -> Error {
     fail(
       K::NAME,
-      &format!("expected {}, got {}", K::TARGET.name(), input.type_of()),
+      &format!("expected {}, got {}", K::TARGET.name(), type_shown(input)),
     )
   }
 }
@@ -1608,6 +1818,64 @@ mod tests {
       }
     }
     assert_eq!((decimal("-12"), decimal("12")), (Some(-12), Some(12)));
+  }
+
+  /// What a message says of a value is what its type prints, and makes no type.
+  #[test]
+  fn a_type_shown_is_the_type() {
+    use crate::Type;
+    let scalars = [
+      Var::None,
+      Var::Bool(true),
+      Var::Int(1),
+      Var::Float(1.5),
+      Var::float2(1.0, 2.0),
+      Var::float3(1.0, 2.0, 3.0),
+      Var::float4(1.0, 2.0, 3.0, 4.0),
+      Var::string("a"),
+      Var::bytes(b"a"),
+    ];
+    let mut seed = 7u64;
+    let mut below = |n: usize| {
+      seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+      (seed >> 33) as usize % n
+    };
+    let mut values = scalars.to_vec();
+    for i in 0..if cfg!(miri) { 40 } else { 600 } {
+      let parts: Vec<Var> = (0..below(4))
+        .map(|_| values[below(values.len())].clone())
+        .collect();
+      let keys = ["a", "b c", "z-1", "é"];
+      values.push(match i % 3 {
+        0 => Var::seq(parts),
+        1 => Var::table(keys.into_iter().zip(parts)),
+        _ => Var::table(keys.into_iter().rev().zip(parts)).into_struct_tables(),
+      });
+    }
+    let mut whole = 0;
+    for value in &values {
+      let shown = type_shown(value);
+      assert!(shown.chars().count() <= SHOWN + 20);
+      if shown.contains('…') {
+        continue;
+      }
+      whole += 1;
+      assert_eq!(shown, value.type_of().to_string());
+    }
+    assert!(whole * 2 > values.len(), "{whole} of {}", values.len());
+    let types = Type::registered();
+    let large = Var::table((0..500).map(|i| (format!("never-seen-{i}"), Var::Int(i))));
+    let shown = type_shown(&Var::seq(vec![large; 9]));
+    assert!(
+      shown.starts_with("[({never-seen-0: Int never-seen-1: Int"),
+      "{shown}"
+    );
+    if !cfg!(miri) {
+      let long = Var::table([("k".repeat(100_000), Var::Int(1))]);
+      assert!(type_shown(&long).len() < 1000 && shown.len() < 1000);
+    }
+    // Other tests may make types meanwhile, but hardly five hundred keys.
+    assert!(Type::registered() < types + 200);
   }
 
   #[test]

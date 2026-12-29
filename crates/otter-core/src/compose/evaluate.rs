@@ -303,7 +303,7 @@ fn pipeline(
       flow: Vec::new(),
     }),
     restart_deps: Vec::new(),
-    functions,
+    functions: std::sync::Arc::new(functions),
     keeps,
   });
   Ok((wire, deps))
@@ -329,7 +329,7 @@ fn run(wire: Arc<CompiledWire>, meter: &Meter) -> Result<Var> {
   let instance = crate::InstanceId::MAX;
   let mut ictx = InstanceCtx { instance };
   let mut locals = wire.fresh_locals();
-  let table = Arc::new(wire.functions.clone());
+  let table = wire.functions.clone();
   let mut engine = Engine::instantiate(wire, &mut ictx).map_err(|e| failure(e.to_string()))?;
   let mut revisions = crate::reload::Revisions::default();
   revisions.flat.set_table(table.clone());
@@ -414,25 +414,17 @@ fn not_compose_time(analysis: &Analysis) -> Option<Error> {
   // The innermost occurrence responsible: a composite or a call carries
   // what its children do, so the first one found is followed down to the
   // shard inside it that does it.
-  let first = |pick: &dyn Fn(&Occurrence) -> bool| {
-    let found: Vec<Occurrence> = analysis.occurrences.iter().filter(|o| pick(o)).collect();
-    let inner = |o: &Occurrence| {
-      !found
-        .iter()
-        .any(|d| d.path.len() > o.path.len() && d.path.starts_with(&o.path))
-    };
-    found.iter().find(|o| inner(o)).cloned()
-  };
+  let occurrences = &analysis.occurrences;
   let (reason, path) =
     if let Some((label, pick)) = effects.iter().find(|(_, pick)| pick(analysis.effects)) {
       (
         format!("it has the effect `{label}`"),
-        first(&|o| pick(o.effects)).map(|o| o.path),
+        occurrences.innermost(&|effects, _, _| pick(effects)),
       )
     } else if analysis.lifetime != Lifetime::Stateless {
       (
         "it holds persistent state".to_string(),
-        first(&|o| o.lifetime != Lifetime::Stateless).map(|o| o.path),
+        occurrences.innermost(&|_, lifetime, _| lifetime != Lifetime::Stateless),
       )
     } else if let Some(access) = analysis.uses.first().or(analysis.mutates.first()) {
       (
@@ -442,8 +434,9 @@ fn not_compose_time(analysis: &Analysis) -> Option<Error> {
     } else if let Some(name) = &analysis.not_compose_time {
       (
         "it is not on the list of shards compose-time evaluation may run".to_string(),
-        first(&|o| matches!(o.path.last(), Some(PathStep::Shard { name: n, .. }) if **n == **name))
-          .map(|o| o.path),
+        occurrences.innermost(
+          &|_, _, at| matches!(at, Some(PathStep::Shard { name: n, .. }) if **n == **name),
+        ),
       )
     } else {
       return None;

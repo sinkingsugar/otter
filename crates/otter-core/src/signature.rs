@@ -374,6 +374,72 @@ impl Occurrences {
       }
     })
   }
+  /// The last step of the first occurrence `pick` accepts, given its effects,
+  /// its lifetime and that step. A callee's occurrences, shared by every call
+  /// of it, are searched once: `iter` would visit them once per path.
+  pub(crate) fn first(
+    &self,
+    pick: impl Fn(Effects, Lifetime, Option<&PathStep>) -> bool,
+  ) -> Option<Option<&PathStep>> {
+    let mut seen = crate::hash::HashSet::default();
+    let mut stack: Vec<(_, Option<&PathStep>)> = vec![(self.0.iter(), None)];
+    while let Some((entries, at)) = stack.last_mut() {
+      match entries.next() {
+        Some(OccurrenceEntry::Node(node)) => {
+          let at = node.path.last().or(*at);
+          if pick(node.effects, node.lifetime, at) {
+            return Some(at);
+          }
+        }
+        Some(OccurrenceEntry::Child(path, child)) => {
+          if seen.insert(std::sync::Arc::as_ptr(&child.0) as usize) {
+            let at = path.last().or(*at);
+            stack.push((child.0.iter(), at));
+          }
+        }
+        Some(OccurrenceEntry::Call(_)) => {}
+        None => {
+          stack.pop();
+        }
+      }
+    }
+    None
+  }
+  /// The path to the first occurrence `pick` accepts with none it accepts
+  /// inside it; shared occurrences are searched once, as in [`Self::first`].
+  pub(crate) fn innermost(
+    &self,
+    pick: &dyn Fn(Effects, Lifetime, Option<&PathStep>) -> bool,
+  ) -> Option<Vec<PathStep>> {
+    fn search(
+      list: &Occurrences,
+      at: Option<&PathStep>,
+      pick: &dyn Fn(Effects, Lifetime, Option<&PathStep>) -> bool,
+      seen: &mut crate::hash::HashSet<usize>,
+    ) -> Option<Vec<PathStep>> {
+      // A list is one shard's: its own node first, then what it holds.
+      let mut own = None;
+      for entry in list.0.iter() {
+        match entry {
+          OccurrenceEntry::Node(node) => {
+            if own.is_none() && pick(node.effects, node.lifetime, node.path.last().or(at)) {
+              own = Some(node.path.clone());
+            }
+          }
+          OccurrenceEntry::Child(path, child) => {
+            if seen.insert(std::sync::Arc::as_ptr(&child.0) as usize)
+              && let Some(inside) = search(child, path.last().or(at), pick, seen)
+            {
+              return Some(path.iter().cloned().chain(inside).collect());
+            }
+          }
+          OccurrenceEntry::Call(_) => {}
+        }
+      }
+      own
+    }
+    search(self, None, pick, &mut Default::default())
+  }
   pub(crate) fn insert(&mut self, index: usize, occurrence: Occurrence) {
     let entries = std::sync::Arc::make_mut(&mut self.0);
     if let Some(call) = occurrence.call {
@@ -407,9 +473,13 @@ pub struct Analysis {
   pub uses: Vec<MeshAccess>,
   pub mutates: Vec<MeshAccess>,
   pub occurrences: Occurrences,
-  /// The first native shard reached that a compose-time evaluation may not
-  /// run (`compose_time::eligible`), by name.
+  /// A native shard reached that a compose-time evaluation may not run
+  /// (`compose_time::eligible`), by name: the first, but one that is
+  /// `uncounted` before any that is not.
   pub not_compose_time: Option<&'static str>,
+  /// That shard may not run under a value limit either
+  /// (`compose_time::counted`).
+  pub(crate) uncounted: bool,
   /// The path to the first shard reached that reads or assigns a mesh
   /// variable, relative like the occurrences.
   pub mesh_at: Option<Vec<PathStep>>,
@@ -423,11 +493,18 @@ impl Default for Analysis {
       mutates: Vec::new(),
       occurrences: Occurrences::default(),
       not_compose_time: None,
+      uncounted: false,
       mesh_at: None,
     }
   }
 }
 impl Analysis {
+  /// A shard reached that is not known to count what it allocates, by name:
+  /// with one, a run under a value limit is refused
+  /// (`RunBudget::limit_values`).
+  pub fn uncounted_shard(&self) -> Option<&'static str> {
+    self.not_compose_time.filter(|_| self.uncounted)
+  }
   pub(crate) fn access(&mut self, name: &str, ty: Type, write: bool) {
     let target = if write {
       &mut self.mutates
@@ -461,8 +538,9 @@ impl Analysis {
       self.access(&access.name, access.ty, true);
     }
     self.occurrences.include(&child.occurrences, prefix);
-    if self.not_compose_time.is_none() {
+    if self.not_compose_time.is_none() || child.uncounted && !self.uncounted {
       self.not_compose_time = child.not_compose_time;
+      self.uncounted = child.uncounted;
     }
   }
   pub fn mesh_json(accesses: &[MeshAccess]) -> String {

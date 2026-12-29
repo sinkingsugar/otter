@@ -112,6 +112,8 @@ struct Body<'a> {
   old: bool,
   /// Only numbers, so that nothing has to be released when a call ends.
   plain: bool,
+  /// Only shards that count what they allocate, and more of them.
+  counted: bool,
   out: String,
 }
 
@@ -245,7 +247,124 @@ impl Body<'_> {
     }
   }
 
+  /// One of what only programs under a value limit have (`limits.rs`).
+  fn counted_statement(&mut self, scope: &mut Scope) {
+    let (s, x) = (self.value(scope, Ty::Ints), self.value(scope, Ty::Int));
+    let (t, u) = (self.value(scope, Ty::Text), self.value(scope, Ty::Text));
+    let n = self.name();
+    let (ty, value) = match self.rng.below(27) {
+      0 => {
+        self.line(&format!("{s} | Var({n})"));
+        let more = self.value(scope, Ty::Ints);
+        self.line(&format!("{more} | Extend({n})"));
+        scope.mutable.push((Ty::Ints, n.clone()));
+        return scope.names.push((Ty::Ints, n));
+      }
+      1 => {
+        let growing = scope.mutable(Ty::Ints);
+        if let Some(to) = growing.first() {
+          self.line(&format!("{x} | PrependTo({to})"));
+        }
+        return;
+      }
+      2 => (Ty::Ints, format!("{s} | Reverse")),
+      3 => (Ty::Int, format!("{s} | IndexOf({x})")),
+      4 => {
+        self.line(&format!("[{x} {x}] = {n}"));
+        (Ty::Ints, format!("{s} | IndexOf({n} all: true)"))
+      }
+      5 => (Ty::Ints, format!("{s} | Filter({{IsMore({x})}})")),
+      6 => (Ty::Ints, format!("{s} | Map({{Math.Max({x})}})")),
+      7 => (Ty::Ints, format!("{t} | StringToBytes | BytesToInts")),
+      8 => (Ty::Ints, format!("{t} | String.CodePoints")),
+      9 => {
+        self.line(&format!("[{s} {s} {x}] | ToAny = {n}"));
+        (Ty::Int, format!("[{n} {n}] | ToString | Count"))
+      }
+      10 => {
+        self.line(&format!("{x} | IsAny({s}) = {n}"));
+        (Ty::Int, format!("0 | If({{{n}}} {{1}} {{2}})"))
+      }
+      // A key that costs something to look up.
+      11 => (
+        Ty::Text,
+        format!("{t} | String.PadEnd(width: 40 with: \"k\")"),
+      ),
+      12 => {
+        let table = self.value(scope, Ty::Table);
+        (
+          Ty::Table,
+          format!("{table} | Filter({{IsNotNone}}) | ToAnyTable"),
+        )
+      }
+      13 => {
+        // Texts of texts, in a loop: the limits' own ground.
+        let times = self.rng.below(7);
+        self.line(&format!("{t} | Var({n})"));
+        self.line(&format!(
+          "Repeat({{ [{n} {u} {n}] | String.Format | Update({n}) }} times: {times})"
+        ));
+        return scope.names.push((Ty::Text, n));
+      }
+      14 => {
+        let times = self.rng.below(9);
+        self.line(&format!("{s} | ToAny | Var({n})"));
+        self.line(&format!(
+          "Repeat({{ [{n} {x} {n}] | ToAny | Update({n}) }} times: {times})"
+        ));
+        (Ty::Int, format!("{n} | ToString | String.ByteLength"))
+      }
+      15 => {
+        let table = self.value(scope, Ty::Table);
+        self.line(&format!("{table} | Var({n})"));
+        self.line(&format!("{x} | Update({n} {t})"));
+        self.line(&format!("{x} | Update({n} {u})"));
+        (Ty::Int, format!("{n} | ToString | Count"))
+      }
+      16 => (Ty::Ints, format!("{s} | Sort")),
+      17 => (Ty::Ints, format!("{s} | Slice(from: -2)")),
+      18 => (Ty::Text, format!("{t} | Slice(from: 1 to: 3)")),
+      19 => (Ty::Text, format!("{t} | String.Trim | String.EncodeURI")),
+      20 => (Ty::Text, format!("{t} | ToBase64")),
+      21 => (Ty::Int, format!("{t} | ToBase64 | FromBase64 | Count")),
+      22 => {
+        let r = self.value(scope, Ty::Record);
+        self.line(&format!("[{r} {s} {t} {x}] = {n}"));
+        (Ty::Text, format!("{n} | ToJson"))
+      }
+      23 => {
+        let table = self.value(scope, Ty::Table);
+        self.line(&format!("[{table} {s} {t}] = {n}"));
+        (
+          Ty::Int,
+          format!("{n} | ToJson(indent: 2) | FromJson | ToString | Count"),
+        )
+      }
+      24 => {
+        let test = self.rng.pick(&["Contains", "Starts", "Ends"]);
+        self.line(&format!("{t} | String.{test}({u}) = {n}"));
+        (Ty::Int, format!("0 | If({{{n}}} {{1}} {{2}})"))
+      }
+      25 => {
+        self.line(&format!("[{t} {u}] | Sort = {n}"));
+        (Ty::Text, format!("{n} | String.Join(\"-\")"))
+      }
+      _ => {
+        self.line(&format!("{t} | Var({n})"));
+        self.line(&format!("{n} | PrependTo({n})"));
+        (
+          Ty::Int,
+          format!("{n} | Is({t}) | If({{Is(true)}} {{1}} {{0}})"),
+        )
+      }
+    };
+    self.bind(scope, ty, &value);
+  }
+
   fn statement(&mut self, scope: &mut Scope, nest: usize) {
+    if self.counted && !self.plain && self.rng.chance(30) {
+      return self.counted_statement(scope);
+    }
     let mut which = self.rng.below(if nest > 0 { 38 } else { 30 });
     if self.plain && !matches!(which, 0..=3 | 5..=8 | 22 | 23 | 28..=36) {
       which = self.rng.below(9);
@@ -792,7 +911,18 @@ impl Body<'_> {
 }
 
 /// The program of a seed. `old`: only what the language had at 06a1999.
+#[allow(dead_code, reason = "for flat.rs alone")]
 pub fn generate(seed: u64, old: bool) -> String {
+  program(seed, old, false)
+}
+
+/// The program of a seed that may run under a value limit.
+#[allow(dead_code, reason = "for limits.rs alone")]
+pub fn generate_counted(seed: u64) -> String {
+  program(seed, false, true)
+}
+
+fn program(seed: u64, old: bool, counted: bool) -> String {
   let mut rng = Rng::new(seed);
   let count = 1 + rng.below(4);
   let framed = rng.chance(10);
@@ -844,6 +974,7 @@ pub fn generate(seed: u64, old: bool) -> String {
       framed,
       old,
       plain,
+      counted,
       out: String::new(),
     };
     if input == "x" {

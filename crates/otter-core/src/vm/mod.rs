@@ -91,9 +91,14 @@ struct Vm<'a> {
   /// What the meter counts when `rest` and the line's tail are used up.
   portion: i64,
   meter: Option<&'a Meter>,
-  /// The meter of a compose-time evaluation: it also counts what is made,
-  /// compared and printed by size (`Meter::allocate`, `traverse`, `nest`).
+  /// The meter limits values: it also counts what is made, compared and
+  /// printed by size (`Meter::allocate`, `traverse`, `nest`). `code::audit`
+  /// says which instructions then have to count.
   sized: bool,
+  /// Then, whether the loop counts the simple cases by itself (`counted`),
+  /// and the largest value there may be.
+  counts: bool,
+  most: usize,
   engine: Option<&'a EngineCalls>,
   stack: Option<Box<Stack>>,
   /// The flow's instruction the engine has to do, when a call stopped the
@@ -181,7 +186,10 @@ pub(crate) fn run(
     rest: 0,
     portion: 0,
     meter,
-    sized: meter.is_some_and(|m| !m.at_run_time()),
+    // `limited` says.
+    sized: false,
+    counts: false,
+    most: 0,
     engine,
     stack: None,
     stopped: None,
@@ -244,6 +252,9 @@ impl Vm<'_> {
     // SAFETY: Running, which the caller has.
     unsafe {
       let (used, stop) = meter.portion();
+      self.sized = meter.sizes();
+      self.counts = meter.counts_in_loop();
+      self.most = meter.limits().value_bytes;
       self.portion = stop as i64;
       self.rest = stop as i64 - used as i64 - i64::from(self.at().tail);
       let mut careful = false;
@@ -478,6 +489,22 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
       };
     }
     #[cfg(any(debug_assertions, feature = "output-checks"))]
+    let mut owed = false;
+    // For what counted, `$units`: less than 0, and it is left to `in_full`.
+    macro_rules! pay {
+      ($units:expr, $slow:lifetime) => {{
+        let units: i64 = $units;
+        if units < 0 {
+          break $slow;
+        }
+        rest -= units;
+        #[cfg(any(debug_assertions, feature = "output-checks"))]
+        {
+          owed = false;
+        }
+      }};
+    }
+    #[cfg(any(debug_assertions, feature = "output-checks"))]
     let mut last: *const Ins = std::ptr::null();
     'run: loop {
       #[cfg(any(debug_assertions, feature = "output-checks"))]
@@ -490,6 +517,10 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
           }
         }
         last = pc;
+        if METERED && vm.sized {
+          assert!(!owed, "done without counting before {:?}", (*pc).code);
+          owed = owes(vm, &*pc, base);
+        }
       }
       let mut ins = &*pc;
       if CAREFUL {
@@ -776,7 +807,10 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
                   next!()
                 }
                 Code::SetSlot => {
-                  if METERED && vm.sized {
+                  if METERED
+                    && vm.sized
+                    && !(vm.counts && sets_in_place(place!(ins.a), place!(ins.b)))
+                  {
                     break 'slow;
                   }
                   let (to, from) = (place!(ins.a), place!(ins.b));
@@ -963,7 +997,14 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
                 (Var::Int(x), Var::Int(y)) => x == y,
                 (Var::None, Var::None) => true,
                 (Var::Bool(x), Var::Bool(y)) => x == y,
-                _ if METERED && vm.sized => break 'slow,
+                (x, y) if METERED && vm.sized => {
+                  pay!(to_compare(vm, x, y, rest), 'slow);
+                  let equal = equal(x, y);
+                  if ins.x & BORROWED != 0 {
+                    std::ptr::write(slot!(ins.a), Var::None);
+                  }
+                  equal
+                }
                 (x, y) => {
                   let equal = equal(x, y);
                   if ins.x & BORROWED != 0 {
@@ -981,6 +1022,9 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
               let to = slot!(ins.a);
               let (from, key) = (place!(ins.b), place!(ins.c));
               let (Var::Seq(items), Var::Int(i)) = (&*from, &*key) else {
+                if METERED && vm.sized && counts_key(key) {
+                  pay!(to_look_up(vm, from, key, rest), 'slow);
+                }
                 if take_key_into(to, from, key) {
                   next!()
                 }
@@ -1009,6 +1053,12 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
                 }
                 std::ptr::write(slot!(ins.a), entry);
                 next!()
+              }
+              if METERED && vm.sized && ins.code == Code::TakeLent {
+                let key = place!(ins.c);
+                if counts_key(key) {
+                  pay!(to_look_up(vm, place!(ins.b), key, rest), 'slow);
+                }
               }
               if !take_lent_into(vm, ins, base) {
                 break 'slow;
@@ -1227,6 +1277,10 @@ unsafe fn execute<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
         return exit;
       }
       (pc, base, sp) = (vm.pc, vm.base, vm.sp);
+      #[cfg(any(debug_assertions, feature = "output-checks"))]
+      {
+        owed = false;
+      }
       // Nothing reads it before the next is made (`in_full`); said, so that
       // it takes no register across the call.
       made = 0;
@@ -1246,7 +1300,19 @@ unsafe fn in_full<const METERED: bool, const CAREFUL: bool>(vm: &mut Vm<'_>) -> 
   // SAFETY: Running: the state is the loop's, and `slow` leaves the next.
   unsafe {
     loop {
-      let step = slow(vm, &*vm.pc, vm.pc, vm.base, vm.rest);
+      // A simple case under a value limit first: here, so that the loop's code
+      // without one is as if there were none.
+      let units = match METERED && vm.counts {
+        true => counted(vm, &*vm.pc, vm.base, vm.rest),
+        false => -1,
+      };
+      let step = match units {
+        0.. => Step {
+          pc: vm.pc.add(1),
+          rest: vm.rest - units,
+        },
+        _ => slow(vm, &*vm.pc, vm.pc, vm.base, vm.rest),
+      };
       if step.pc.is_null() {
         // `slow` left `vm` where it stopped.
         return Some(vm.stopped.map_or(Exit::Failed, Exit::Done));
@@ -1412,6 +1478,233 @@ unsafe fn take_key_into(to: *mut Var, from: *const Var, key: *const Var) -> bool
     assign(&mut *to, entry);
     true
   }
+}
+
+/// Whether looking `key` up costs something by its size (`Meter::read`).
+#[inline(always)]
+unsafe fn counts_key(key: *const Var) -> bool {
+  // SAFETY: a Place, only read.
+  matches!(unsafe { &*key }, Var::String(k) if k.len() >= crate::compose_time::TRAVERSAL_BYTES)
+}
+
+/// Whether `value` holds others, and a meter has to look at each.
+#[inline(always)]
+fn holds(value: &Var) -> bool {
+  matches!(value, Var::Seq(_) | Var::Table(_))
+}
+
+/// Whether `from` becomes an entry of the table `to` with nothing to count:
+/// the entry is there, nothing else holds the table, and the value nests
+/// nothing. Then nothing is allocated, copied or looked at by its size.
+#[inline(always)]
+unsafe fn sets_in_place(to: *const Var, from: *const Var) -> bool {
+  // SAFETY: Places, only read.
+  unsafe { matches!(&*to, Var::Table(table) if !table.is_shared()) && !holds(&*from) }
+}
+
+/// What to pay to compare two values that nest nothing, as `Meter::traverse`
+/// says; less than 0 to leave it to `slow`: also when `rest` may not do.
+#[inline(never)]
+unsafe fn to_compare(vm: &Vm<'_>, x: *const Var, y: *const Var, rest: i64) -> i64 {
+  use crate::compose_time::{TRAVERSAL_BYTES, flat_size};
+  // SAFETY: Places, only read.
+  let sizes = unsafe { (flat_size(&*x), flat_size(&*y)) };
+  let (true, (Some(x), Some(y))) = (vm.counts, sizes) else {
+    return -1;
+  };
+  let units = (x / TRAVERSAL_BYTES + y / TRAVERSAL_BYTES + 2) as i64;
+  if x.max(y) <= vm.most && units <= rest {
+    units
+  } else {
+    -1
+  }
+}
+
+/// What to pay to look a long key up in a table, as `to_compare`.
+#[inline(never)]
+unsafe fn to_look_up(vm: &Vm<'_>, table: *const Var, key: *const Var, rest: i64) -> i64 {
+  // SAFETY: Places, only read.
+  match unsafe { (&*table, &*key) } {
+    (Var::Table(_), Var::String(key)) if vm.counts => {
+      let units = (key.len() / crate::compose_time::TRAVERSAL_BYTES) as i64;
+      if units <= rest { units } else { -1 }
+    }
+    _ => -1,
+  }
+}
+
+/// Does the instruction, which counts on a meter that limits values, if it is
+/// a simple case: what it handles nests nothing, what it changes nothing else
+/// holds, no value gets too large, and `rest` pays for it. Returns what that
+/// costs, the units `slow` would have charged; less than 0, and nothing is
+/// done.
+#[inline(never)]
+unsafe fn counted(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var, rest: i64) -> i64 {
+  use crate::compose_time::{TRAVERSAL_BYTES, flat_size};
+  const SLOW: i64 = -1;
+  const SLOT: usize = size_of::<Var>();
+  let most = vm.most;
+  let pays = |bytes: usize, units: usize| bytes <= most && units as i64 <= rest;
+  // SAFETY: Places, Sole; what an instruction writes is written by the same
+  // functions that do it without a meter.
+  unsafe {
+    // The slot most of them write; of the others `a` is any place.
+    let to = base.wrapping_byte_add(ins.a as usize);
+    match ins.code {
+      Code::Make => {
+        let (operands, _) = operands(vm, ins);
+        for (i, from) in operands.iter().enumerate() {
+          let simple = match *from {
+            // An entry that is kept.
+            NOTHING => {
+              matches!(&*to, Var::Table(table) if table.slot(i).is_some_and(|v| !holds(v)))
+            }
+            from => !holds(&*vm.place(base, from)),
+          };
+          if !simple {
+            return SLOW;
+          }
+        }
+        // Its slots, and a look at each value (`pay_for`).
+        let bytes = operands.len() * SLOT;
+        let units = bytes + operands.len();
+        if !pays(bytes, units) {
+          return SLOW;
+        }
+        make(vm, ins, base);
+        units as i64
+      }
+      Code::Text => {
+        let (operands, _) = operands(vm, ins);
+        let (mut bytes, mut units) = (0, 0);
+        for from in operands {
+          let value = &*vm.place(base, *from);
+          let Some(size) = flat_size(value) else {
+            return SLOW;
+          };
+          if ins.x != 0 && !matches!(value, Var::String(_)) {
+            return SLOW;
+          }
+          bytes += size;
+          units += size / TRAVERSAL_BYTES + 1;
+        }
+        units += bytes;
+        if !pays(bytes, units) || text(vm, ins, base).is_err() {
+          return SLOW;
+        }
+        units as i64
+      }
+      Code::ToText => {
+        let from = vm.place(base, ins.b);
+        let size = flat_size(&Var::Int(0)).expect("a number");
+        let units = size / TRAVERSAL_BYTES + 1 + size;
+        if !pays(size, units) || !text_of_number_into(to, from) {
+          return SLOW;
+        }
+        units as i64
+      }
+      Code::ToInt | Code::ToFloat => {
+        let from = to_read(base, ins.b);
+        let Var::String(text) = &*from else {
+          return SLOW;
+        };
+        let units = text.len() / TRAVERSAL_BYTES;
+        if !pays(0, units) || !parsed_into(to, from, ins) {
+          return SLOW;
+        }
+        units as i64
+      }
+      Code::Count => {
+        let from = vm.place(base, ins.b);
+        let units = match &*from {
+          Var::String(text) => text.len() / TRAVERSAL_BYTES,
+          _ => 0,
+        };
+        if !pays(0, units) || !count_into(to, from, ins) {
+          return SLOW;
+        }
+        units as i64
+      }
+      Code::Element => {
+        let (from, at) = (vm.place(base, ins.b), vm.place(base, ins.c));
+        // Of a fixed size.
+        if element_into(to, from, at, ins.x != 0) {
+          0
+        } else {
+          SLOW
+        }
+      }
+      Code::Assert => {
+        let (value, wanted) = (vm.place(base, ins.a), vm.place(base, ins.b));
+        let units = to_compare(vm, value, wanted, rest);
+        // One that fails is `slow`'s.
+        if units < 0 || equal(value, wanted) != (ins.x & 1 != 0) {
+          return SLOW;
+        }
+        if ins.x & BORROWED != 0 {
+          std::ptr::write(to, Var::None);
+        }
+        units
+      }
+      Code::Equal => {
+        let (x, y) = (vm.place(base, ins.b), vm.place(base, ins.c));
+        let units = to_compare(vm, x, y, rest);
+        if units >= 0 {
+          let equal = equal(x, y) != (ins.x != 0);
+          assign(&mut *to, Var::Bool(equal));
+        }
+        units
+      }
+      Code::Append => {
+        let (text, more) = (vm.place(base, ins.a), vm.place(base, ins.b));
+        let (Var::String(have), Var::String(add)) = (&*text, &*more) else {
+          return SLOW;
+        };
+        let bytes = have.len() + add.len();
+        if !pays(bytes, bytes) || !append_into(text, more) {
+          return SLOW;
+        }
+        bytes as i64
+      }
+      Code::Push => {
+        let (to, from) = (vm.place(base, ins.a), vm.place(base, ins.b));
+        let Var::Seq(items) = &*to else {
+          return SLOW;
+        };
+        // A look at the value, and its slot.
+        let units = 1 + SLOT;
+        let sole = std::sync::Arc::strong_count(items) == 1;
+        if !sole || holds(&*from) || !pays((items.len() + 1) * SLOT, units) {
+          return SLOW;
+        }
+        push_into(to, from, ins.x != 0);
+        units as i64
+      }
+      Code::SetKey => {
+        const ENTRY: usize = size_of::<(std::sync::Arc<str>, Var)>();
+        let (to, from) = (vm.place(base, ins.a), vm.place(base, ins.b));
+        let key = vm.place(base, ins.c);
+        let (Var::Table(table), Var::String(name)) = (&*to, &*key) else {
+          return SLOW;
+        };
+        let (before, units) = (table.len(), 1 + name.len() / TRAVERSAL_BYTES);
+        // As if the key were new.
+        if !sets_in_place(to, from) || !pays((before + 1) * ENTRY, units + ENTRY) {
+          return SLOW;
+        }
+        set_key_into(to, from, ins.x != 0, key);
+        let added = matches!(&*to, Var::Table(table) if table.len() > before);
+        (units + if added { ENTRY } else { 0 }) as i64
+      }
+      _ => SLOW,
+    }
+  }
+}
+
+/// A slot of the frame.
+unsafe fn to_read(base: *mut Var, r: Ref) -> *mut Var {
+  // SAFETY: the caller's: a place in the frame.
+  unsafe { base.byte_add(r as usize) }
 }
 
 /// `Code::SetSlot` and `Code::SetKey` without a meter; `false` when `to`
@@ -1922,6 +2215,30 @@ unsafe fn affordable(vm: &mut Vm<'_>) -> bool {
   false
 }
 
+/// Whether the instruction has to count on a meter that limits values, so
+/// that the loop may not do it (`code::audit`).
+#[cfg(any(debug_assertions, feature = "output-checks"))]
+unsafe fn owes(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> bool {
+  // SAFETY: Places, only read, and only of instructions that read them.
+  unsafe {
+    let plain = |r: Ref| (*vm.place(base, r)).is_plain();
+    match code::audit(ins.code) {
+      code::Audit::Fixed => false,
+      code::Audit::CountsKey => counts_key(vm.place(base, ins.c)),
+      code::Audit::Counts => match ins.code {
+        Code::JumpEqual | Code::Assert => !(plain(ins.a) && plain(ins.b)),
+        Code::Equal => !(plain(ins.b) && plain(ins.c)),
+        Code::ToInt | Code::ToFloat | Code::Count | Code::Expect => !plain(ins.b),
+        Code::SetSlot => {
+          !vm.meter.is_some_and(Meter::at_run_time)
+            || !sets_in_place(vm.place(base, ins.a), vm.place(base, ins.b))
+        }
+        _ => true,
+      },
+    }
+  }
+}
+
 /// The value an instruction wrote, against the type compose gave it.
 #[cfg(any(debug_assertions, feature = "output-checks"))]
 unsafe fn check(vm: &Vm<'_>, ins: &Ins) -> Result<()> {
@@ -2177,6 +2494,17 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         tri!(Err(Error::Activation("Inc: integer overflow".into())))
       }
       Code::TakeLent | Code::TakeSlotLent => {
+        let mut next = next;
+        if let Some(meter) = vm.meter
+          && code == Code::TakeLent
+        {
+          let key = || meter.key(&*vm.place(base, ins.c));
+          next.rest = count!(metered(vm, meter, key)).1;
+          vm.rest = next.rest;
+          if take_lent_into(vm, ins, base) {
+            return next;
+          }
+        }
         // A number of a vector, or a failure.
         let from = vm.place(base, ins.b);
         let taken = if code == Code::TakeLent {
@@ -2185,11 +2513,18 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           tri!(data::take_slot(&*from, ins.c as usize))
         };
         take_lent(to(ins.a), &raw const taken, from, ins.x & !LENDS);
+        return next;
       }
       Code::Take => {
         let (value, key) = (&*vm.place(base, ins.b), &*vm.place(base, ins.c));
+        let mut next = next;
+        if let Some(meter) = vm.meter {
+          next.rest = count!(metered(vm, meter, || meter.key(key))).1;
+          vm.rest = next.rest;
+        }
         let taken = tri!(data::take_value(value, key));
         assign(&mut *to(ins.a), taken);
+        return next;
       }
       Code::TakeSlot => {
         let taken = tri!(data::take_slot(&*vm.place(base, ins.b), ins.c as usize));
@@ -2202,6 +2537,14 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           _ => &*vm.place(base, ins.c),
         };
         let (table, value) = (vm.place(base, ins.a), &*vm.place(base, ins.b));
+        if code == Code::SetSlot
+          && vm.sized
+          && vm.meter.is_some_and(Meter::at_run_time)
+          && sets_in_place(table, value)
+        {
+          tri!(data::set_entry(&mut *table, key, value, None));
+          return next;
+        }
         // One entry of a table made anew (`Code::SetSlot`): what making it
         // costs.
         if let (Some(meter), Op::TableMake(_, operands)) = (vm.meter, &vm.instruction().op) {
@@ -2305,6 +2648,8 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         }
         let equal = ins.x & 1 != 0;
         if values::values_equal(value, wanted) != equal {
+          // What was paid for stays paid for.
+          vm.rest = next.rest;
           let err = crate::shards::checks::assertion_failed(equal, value, wanted);
           vm.error = Some(err);
           return FAILED;
@@ -2322,7 +2667,13 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
           assign(&mut *to(ins.a), value);
           return next;
         };
-        let (value, rest) = count!(metered(vm, meter, || general(vm, ins, base)));
+        let (value, rest) = count!(metered(vm, meter, || {
+          if let Op::TakePath(keys) = &vm.instruction().op {
+            let mut keys = keys.as_seq().unwrap_or(&[]).iter();
+            keys.try_for_each(|key| meter.key(key))?;
+          }
+          general(vm, ins, base)
+        }));
         end_loan(vm.place(base, ins.b), ins);
         assign(&mut *to(ins.a), value);
         return Step { pc: next.pc, rest };
@@ -2331,6 +2682,14 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         // The activation or its slots do not fit: more room, then again.
         let header = &*pc.byte_offset(ins.b as i32 as isize).sub(1);
         let reach = (ins.a + header.a) as usize / size_of::<Var>();
+        let mut rest = rest;
+        if let Some(meter) = vm.meter
+          && vm.sized
+        {
+          let stack = vm.stack.as_ref().expect("a call runs on the stack");
+          let bytes = stack.grown(vm.sp, base, reach);
+          rest = count!(metered(vm, meter, || meter.flat_stack(bytes))).1;
+        }
         let stack = vm.stack.as_mut().expect("a call runs on the stack");
         let (sp, moved) = match stack.grow(vm.sp, base, reach) {
           Ok(room) => room,
@@ -2440,6 +2799,10 @@ unsafe fn general(vm: &Vm<'_>, ins: &Ins, base: *mut Var) -> Result<Var> {
             _ => size_of::<Var>(),
           };
           meter.allocate(items.len() * each)?;
+          if let (Var::Table(table), true) = (slot(source), vm.sized) {
+            // Its keys are compared as the new one is made.
+            meter.read(table.keys().map(str::len).sum())?;
+          }
         }
         iterate::rebuild(slot(source), value, *filter)
       }
@@ -2493,8 +2856,29 @@ unsafe fn call_out(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, r
     }
     // A compose-time evaluation records how deep it went.
     let watched = vm.meter.is_some_and(|m| !m.at_run_time());
+    let mut rest = rest;
     if let Some(meter) = vm.meter {
       meter.note_depth(depth + 1);
+      if vm.sized {
+        // What it pays for the stack is not to depend on earlier runs.
+        let fresh = !meter.used_flat_stack();
+        let stack = vm.stack.get_or_insert_with(|| {
+          let stack = engine.flat().take_stack();
+          if fresh { Box::default() } else { stack }
+        });
+        if fresh {
+          meter.starts_flat_stack(stack.size());
+        }
+        let bytes = stack.started(body.reach);
+        match metered(vm, meter, || meter.flat_stack(bytes)) {
+          Ok((_, left)) => rest = left,
+          Err((err, more)) => {
+            vm.rest -= more as i64;
+            vm.error = Some(err);
+            return FAILED;
+          }
+        }
+      }
     }
     let frames = vm.frames(base);
     let stack = vm.stack.get_or_insert_with(|| engine.flat().take_stack());
@@ -2564,9 +2948,13 @@ unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> i64 {
       // its own.
       copy(&*from)
     };
+    let mut owed = i64::from(call.fuel);
     if ins.x & RELEASES != 0 {
       let lists = &(&*vm.program).lists;
       let at = ins.a as usize;
+      if let Some(meter) = vm.meter {
+        owed += meter.releases(lists[at] as usize) as i64;
+      }
       for slot in &lists[at + 1..][..lists[at] as usize] {
         assign(&mut *base.add(*slot as usize), Var::None);
       }
@@ -2587,7 +2975,7 @@ unsafe fn give_back(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var) -> i64 {
       vm.consts = (&*framed).consts.as_ptr();
     }
     vm.pc = caller.pc.add(2);
-    i64::from(call.fuel)
+    owed
   }
 }
 

@@ -58,10 +58,9 @@ pub struct Mesh {
   wires: HashMap<String, WireDef>,
   functions: HashMap<String, FunctionDef>,
   cache: ComposeCache,
-  /// Every function body compiled wires were composed against, by key.
-  prepared_functions: FunctionRegistry,
-  /// `prepared_functions` as shared by running instances (recursive call
-  /// sites resolve through the table pinned at their outermost entry).
+  /// Every function body compiled wires were composed against, by key, as
+  /// shared by running instances (recursive call sites resolve through the
+  /// table pinned at their outermost entry).
   table: Arc<FunctionRegistry>,
   reset_policy: ResetPolicy,
   report: ReloadReport,
@@ -101,7 +100,6 @@ impl Mesh {
       wires: HashMap::default(),
       functions: HashMap::default(),
       cache,
-      prepared_functions: HashMap::default(),
       table: Arc::new(HashMap::default()),
       reset_policy: ResetPolicy::default(),
       report: ReloadReport::default(),
@@ -274,18 +272,29 @@ impl Mesh {
     let wire = self
       .cache
       .get_or_compose(&def, input, &env, &mut Vec::new(), 0)?;
-    let mut added = false;
-    for (key, body) in &wire.functions {
-      if !self.prepared_functions.contains_key(key) {
-        self.prepared_functions.insert(key.clone(), body.clone());
-        added = true;
-      }
-    }
-    if added {
-      self.table = Arc::new(self.prepared_functions.clone());
-      self.revisions.flat.set_table(self.table.clone());
-    }
+    self.know_functions(&wire.functions);
     Ok(wire)
+  }
+
+  /// Makes the bodies a wire was composed against known to this mesh, which
+  /// may not have compiled it (a tool's calls). A body under a key it knows
+  /// is as good: a wire is spawned only where every definition it depends
+  /// on is the same.
+  fn know_functions(&mut self, functions: &Arc<FunctionRegistry>) {
+    if Arc::ptr_eq(&self.table, functions) || functions.keys().all(|k| self.table.contains_key(k)) {
+      return;
+    }
+    if self.table.is_empty() {
+      self.table = functions.clone();
+    } else {
+      // Not in place: instances in flight hold the table as it was.
+      let mut table = FunctionRegistry::clone(&self.table);
+      for (key, body) in functions.iter() {
+        table.entry(key.clone()).or_insert_with(|| body.clone());
+      }
+      self.table = Arc::new(table);
+    }
+    self.revisions.flat.set_table(self.table.clone());
   }
 
   /// A fresh compilation candidate retaining the mesh-variable schema and
@@ -395,7 +404,7 @@ impl Mesh {
       // same reason, and the diagnostic should name the edited function.
       let edited = |body: &CompiledFunction| {
         next
-          .prepared_functions
+          .table
           .get(&FunctionKey::of(body))
           .is_some_and(|new| new.def != body.def)
       };
@@ -409,7 +418,7 @@ impl Mesh {
       olds.dedup_by(|a, b| Arc::ptr_eq(a.0, b.0));
       for (old, plans) in olds {
         let key = FunctionKey::of(old);
-        let Some(new) = next.prepared_functions.get(&key) else {
+        let Some(new) = next.table.get(&key) else {
           return Err(crate::Error::Diagnostic(Box::new(
             crate::diagnostic::Diagnostic::new(
               crate::diagnostic::Phase::Compose,
@@ -471,10 +480,9 @@ impl Mesh {
         finish(instance, Outcome::Cancelled);
       }
     }
-    let mut functions = std::mem::take(&mut next.prepared_functions);
-    crate::reload::reuse_unchanged(&self.prepared_functions, &mut functions);
+    let mut functions = FunctionRegistry::clone(&next.table);
+    crate::reload::reuse_unchanged(&self.table, &mut functions);
     crate::reload::reuse_unchanged(&self.revisions.functions, &mut functions);
-    self.prepared_functions = functions.clone();
     self.table = Arc::new(functions.clone());
     self.revisions.install(functions, self.table.clone());
     self.report = std::mem::take(&mut next.report);
@@ -570,6 +578,7 @@ impl Mesh {
         input.type_of()
       )));
     }
+    self.know_functions(&wire.functions);
     let signal = self.signal.get_or_insert_with(Arc::default).clone();
     let completion = Completion::new(wire.name.as_str().into(), self.requests.clone(), signal);
     Ok(self.start(wire.clone(), input, completion))
@@ -693,6 +702,13 @@ impl Mesh {
         continue;
       }
       instance.waiting.wait = Wait::Ready;
+      if budget.limits_values()
+        && let Some(shard) = uncounted(instance, revisions, budget)
+      {
+        let err = crate::compose_time::uncounted(shard);
+        finish(instance, Outcome::Failed(err));
+        continue;
+      }
       step_with(
         instance,
         frame,
@@ -884,6 +900,32 @@ impl Drop for Mesh {
   fn drop(&mut self) {
     self.cancel_all();
   }
+}
+
+/// A shard the instance reaches, or an instruction it runs, that may not run
+/// under a value limit: in its wire, in the bodies its call sites enter now,
+/// and, after a reload, in those they are in still.
+#[cold]
+fn uncounted(
+  instance: &Instance,
+  revisions: &Revisions,
+  budget: &crate::compose_time::RunBudget,
+) -> Option<&'static str> {
+  use super::engine::uncounted_in;
+  let wire = &instance.wire;
+  let found = budget.uncounted(wire, revisions.revision, || {
+    let own = wire.functions.values();
+    let newer = |key| revisions.functions.get(key);
+    let newer = wire.functions.keys().filter_map(newer);
+    let mut bodies = own.chain(newer.flat_map(|body| body.functions.values().chain([body])));
+    uncounted_in(&wire.flow).or_else(|| bodies.find_map(|body| uncounted_in(&body.flow)))
+  });
+  let mut entered = instance
+    .state
+    .iter()
+    .filter(|_| revisions.revision > 0)
+    .flat_map(Engine::function_bodies);
+  found.or_else(|| entered.find_map(|body| uncounted_in(&body.flow)))
 }
 
 /// One activation of one instance.

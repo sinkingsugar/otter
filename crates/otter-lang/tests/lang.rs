@@ -5139,6 +5139,41 @@ mod tools {
     )
   }
 
+  /// A call runs on a fresh mesh, which has to know the bodies recursive
+  /// calls look up.
+  #[test]
+  fn a_recursive_function_runs_in_a_tool() {
+    let tool = |functions: &str, call: &str| {
+      load(&format!(
+        "{functions}\n@fn(T input: {{input: {{}} env: {{}} working-dir: String}} output: String params: {{}} {{ {call} | ToString }})\n{{definition: {{name: \"t\"}} use: \"T\"}}"
+      ))
+      .unwrap()
+    };
+    let none = ToolInput::from_json("{}").unwrap();
+    let down = tool(
+      "@fn(Down input: Int output: Int params: {} { If({IsMore(0)} { Math.Subtract(1) | Down } { 7 }) })",
+      "3 | Down",
+    );
+    let mutual = tool(
+      "@fn(Even input: Int output: Bool params: {} { = n  n | If({Is(0)} {true} {n | Math.Subtract(1) | Odd}) })
+@fn(Odd input: Int output: Bool params: {} { = n  n | If({Is(0)} {false} {n | Math.Subtract(1) | Even}) })",
+      "9 | Even",
+    );
+    for _ in 0..2 {
+      assert_eq!(down.call(&none).unwrap().text, "7");
+      assert_eq!(mutual.call(&none).unwrap().text, "false");
+    }
+    // Without an end, the depth limit stops it.
+    let endless = tool(
+      "@fn(Deeper input: Int output: Int params: {} { Math.Add(1) | Deeper })",
+      "0 | Deeper",
+    );
+    match endless.call(&none) {
+      Err(ToolError::Failed { message, .. }) => assert!(message.contains("depth"), "{message}"),
+      other => panic!("{other:?}"),
+    }
+  }
+
   #[test]
   fn a_tool_describes_itself_and_runs_with_its_input() {
     let tool = load(ECHO).unwrap();
@@ -5340,6 +5375,88 @@ mod tools {
     assert_eq!(out.text, "Hello, Ann! (in )");
   }
 
+  /// The limit is on the text a call returns, as it is written: an escape
+  /// counts as what it becomes, and so do keys, brackets and the text that
+  /// stands in for what has no JSON form.
+  #[test]
+  fn what_a_call_returns_is_within_its_value_limit() {
+    let tool = |body: &str| {
+      load(&format!(
+        "@fn(T input: {{input: {{}} env: {{}} working-dir: String}} output: Any params: {{}} {{ {body} | ToAny }})\n{{definition: {{name: \"t\"}} use: \"T\"}}"
+      ))
+      .unwrap()
+    };
+    let none = ToolInput::from_json("{}").unwrap();
+    let bodies = [
+      "\"a text as it is \\n\"",
+      "[\"\\n\\n\\n\\n\\n\\n\\n\\n\\\"\\\\\"]",
+      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 90 with: c) = t [t]",
+      "\"01\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 90 with: c) = k {} | Var(t) 1 | Update(t k) 2.5 | Update(t \"b\") t",
+      "[1.0 2.5 0.1] | ToFloat3 = v [1 -2 2.0 1.0e300 0.1 true none [] {a: []} v]",
+      // No JSON has these.
+      "\"0102\" | HexToBytes",
+      "\"01\" | HexToBytes = b [0.1 2.0] | ToFloat2 = v [b {k: b n: none} 1.5 2.0 \"\\n\" v]",
+    ];
+    // The types of the others stay for the life of the process, which has
+    // little room on a device.
+    let count = if cfg!(target_os = "espidf") {
+      2
+    } else {
+      bodies.len()
+    };
+    for body in &bodies[..count] {
+      let tool = tool(body);
+      let text = tool.call(&none).unwrap().text;
+      let within = |bytes: usize| {
+        let options = CallOptions {
+          fuel: Some(10_000_000),
+          value_bytes: Some(bytes),
+          ..CallOptions::default()
+        };
+        tool.call_with(&none, &options)
+      };
+      // What making it takes may need more than writing it out.
+      let made = (1..5000).find(|bytes| match within(*bytes) {
+        Err(ToolError::Failed { message, .. }) => message.contains("the call's output"),
+        _ => true,
+      });
+      let made = made.expect("made");
+      match within(text.len()) {
+        Ok(out) => assert_eq!(out.text, text, "{body}"),
+        Err(e) => assert!(made > text.len(), "{body}: {e}, for {} bytes", text.len()),
+      }
+      if made < text.len() {
+        match within(text.len() - 1) {
+          Err(ToolError::Failed { message, .. }) => {
+            assert!(message.contains("the call's output"), "{body}: {message}");
+          }
+          other => panic!("{body}: {other:?}"),
+        }
+      }
+    }
+    // As it was found: 40,000 bytes that become 240,004; a device has room
+    // for a hundredth.
+    let bytes = if cfg!(target_os = "espidf") {
+      400
+    } else {
+      40_000
+    };
+    let options = CallOptions {
+      fuel: Some(1_000_000),
+      value_bytes: Some(bytes + bytes / 20),
+      ..CallOptions::default()
+    };
+    let large = tool(&format!(
+      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: {bytes} with: c) = t [t]"
+    ));
+    match large.call_with(&none, &options) {
+      Err(ToolError::Failed { message, .. }) => {
+        assert!(message.contains("the call's output"), "{message}");
+      }
+      other => panic!("{:.100}", format!("{other:?}")),
+    }
+  }
+
   /// `Once(every:)` reads the clock; a plain `Once` does not.
   #[test]
   fn once_every_declares_the_clock() {
@@ -5468,6 +5585,19 @@ fn a_tool_reports_the_effects_of_its_calls() {
   let waits = load("Pause \"x\"").effects();
   assert!(waits.suspends && waits.time, "{waits:?}");
   assert!(load("\"x\" | Log").effects().io);
+  // A `Maybe` that logs nothing has the effects of its flows alone.
+  let quiet = |action: &str, other: &str| {
+    load(&format!("Maybe({{{action}}} {{{other}}} silent: true)")).effects()
+  };
+  assert_eq!(
+    quiet("\"a\"", "\"b\""),
+    otter_core::signature::Effects::NONE
+  );
+  assert!(quiet("\"a\" | Log", "\"b\"").io);
+  assert!(quiet("\"a\"", "\"b\" | Log").io);
+  assert!(quiet("Pause \"a\"", "\"b\"").suspends);
+  assert!(load("Maybe({\"a\"} {\"b\"})").effects().io);
+  assert!(load("Maybe({\"a\"} {\"b\"} silent: false)").effects().io);
 }
 
 // --- the rest of the core catalog (docs/host-requirements.md §3) ---

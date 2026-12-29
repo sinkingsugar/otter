@@ -1983,6 +1983,16 @@ impl TableBuilder {
     search(&self.0, key)
   }
 
+  pub(crate) fn len(&self) -> usize {
+    self.0.len()
+  }
+
+  /// How many entries come after `key` in key order.
+  pub(crate) fn after(&self, key: &str) -> usize {
+    let (Ok(at) | Err(at)) = self.position(key);
+    self.0.len() - at
+  }
+
   pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Var) -> &mut TableBuilder {
     let key = key.into();
     match self.position(&key) {

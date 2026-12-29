@@ -365,6 +365,32 @@ pub(crate) fn rebasable(old: &CompiledFlow, new: &CompiledFlow) -> bool {
   true
 }
 
+/// A shard in `flow`, or in what it calls and holds, that may not run under a
+/// value limit; or an instruction of it.
+pub(crate) fn uncounted_in(flow: &CompiledFlow) -> Option<&'static str> {
+  let mut work = vec![flow];
+  while let Some(flow) = work.pop() {
+    if let Some(shard) = flow.analysis.uncounted_shard() {
+      return Some(shard);
+    }
+    if let Some(instruction) = flow.code.iter().find(|i| !i.op.audited()) {
+      return Some(instruction.op.name());
+    }
+    for control in flow.nodes.iter().filter_map(|node| node.control()) {
+      let children = match control {
+        Control::Call(call) => call.blocks.len(),
+        _ => control.len(),
+      };
+      let flows = (0..children).filter(|i| match control {
+        Control::Call(call) => matches!(call.blocks[*i], BlockArg::Flow(_)),
+        _ => true,
+      });
+      work.extend(flows.map(|i| child_flow(&control, i)));
+    }
+  }
+  None
+}
+
 /// `flow`'s code ended other than at its end (a failure, `Stop`, `Return`
 /// or `Restart`), skipping the `Clear`s after that point: the values of its
 /// hidden slots end here, since the whole flow ends.
@@ -934,8 +960,10 @@ impl Engine {
     if let Some(child) = self.continuation(h).children.first().copied() {
       return self.enter_kept_frame(child, call, input, ctx);
     }
+    let code = Code::Function(body.clone());
+    Self::pay_for_frames(&code, body.frame(), ctx)?;
     let child = self.build(
-      Code::Function(body.clone()),
+      code,
       None,
       &mut InstanceCtx {
         instance: ctx.instance(),
@@ -952,6 +980,51 @@ impl Engine {
     c.children.push(child);
     c.resets = !call.stateful() && body.native_state;
     Ok(())
+  }
+
+  /// `prepare_function_call` in a metered run, which pays for the locals the
+  /// call releases. Apart, so that the way without a meter
+  /// is as it was.
+  #[inline(never)]
+  fn prepare_metered_call(
+    &mut self,
+    h: Handle,
+    call: &CallCompiled,
+    ctx: &mut ActivationCtx<'_>,
+    meter: &crate::compose_time::Meter,
+  ) -> Result<()> {
+    if !meter.sizes() {
+      return self.prepare_function_call(h, call, ctx);
+    }
+    self.prepare_function_call(h, call, ctx)?;
+    let child = self.continuation(h).children[0];
+    let locals = self.frames.get(child).map_or(0, |f| f.locals().len());
+    meter.charge(meter.releases(locals))
+  }
+
+  /// Pays, under a value limit, for the frames `build` is about to make for
+  /// `code`, with `locals` slots: what they take, down to the last child.
+  #[inline(never)]
+  fn pay_for_frames(code: &Code, locals: usize, ctx: &ActivationCtx<'_>) -> Result<()> {
+    use std::mem::size_of;
+    let Some(meter) = ctx.meter.filter(|m| m.sizes()) else {
+      return Ok(());
+    };
+    let mut bytes = locals * size_of::<Var>();
+    let mut flows = vec![code.flow()];
+    while let Some(flow) = flows.pop() {
+      bytes += size_of::<Frame>() + flow.nodes.len() * size_of::<State>();
+      for control in flow.nodes.iter().filter_map(|node| node.control()) {
+        bytes += size_of::<Continuation>() + control.len() * size_of::<Handle>();
+        if let Control::Custom(_) = control {
+          // Its own state is `Maybe`'s, of a byte: no other composite that has
+          // one runs under a value limit.
+          bytes += 2 * size_of::<Custom>();
+        }
+        flows.extend((0..control.len()).map(|i| child_flow(&control, i)));
+      }
+    }
+    meter.frame(bytes)
   }
 
   /// Enters a call site's kept frame (a stateful component, or a stateless
@@ -1086,8 +1159,10 @@ impl Engine {
       );
     }
     let owner = self.frames.get(site).expect("caller frame").flow().nodes[call].clone();
+    let code = Code::Block(owner, block);
+    Self::pay_for_frames(&code, 0, ctx)?;
     let child = self.build(
-      Code::Block(owner, block),
+      code,
       block_scope,
       &mut InstanceCtx {
         instance: ctx.instance(),
@@ -1134,8 +1209,10 @@ impl Engine {
     ctx: &ActivationCtx<'_>,
   ) -> Result<Handle> {
     let plan = crate::reload::keep_plan(old, new);
+    let code = Code::Function(new.clone());
+    Self::pay_for_frames(&code, new.frame(), ctx)?;
     let child = self.build(
-      Code::Function(new.clone()),
+      code,
       None,
       &mut InstanceCtx {
         instance: ctx.instance(),
@@ -1644,9 +1721,11 @@ impl Engine {
     // The call site is read through the frame's flow, whose reference
     // is not tied to the frame borrow (the frame stays current).
     let prepared = match flow.nodes[node].control() {
-      Some(Control::Call(call)) => self
-        .prepare_function_call(h, call, ctx)
-        .map(|()| (1, call_entry == Some(true))),
+      Some(Control::Call(call)) => match meter {
+        Some(meter) if METERED => self.prepare_metered_call(h, call, ctx, meter),
+        _ => self.prepare_function_call(h, call, ctx),
+      }
+      .map(|()| (1, call_entry == Some(true))),
       Some(Control::Run(run)) => match self.prepare_run(h, node, run, ctx) {
         Ok(true) => return Next::Continue,
         Ok(false) => Ok((0, run.ignores_input)),
@@ -1932,6 +2011,11 @@ fn dispatch_custom(
       Some(Ok(signal)) => {
         custom.reset_state(state);
         return Ok(Dispatch::Complete(Ok(signal)));
+      }
+      // A limit of the run is not the composite's to handle.
+      Some(Err(err)) if ctx.meter.is_some_and(|m| m.ended_by(&err)) => {
+        custom.reset_state(state);
+        return Err(err);
       }
       Some(Err(err)) => Some(Err(err)),
     };

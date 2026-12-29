@@ -171,8 +171,8 @@ pub fn call_type() -> Type {
 }
 
 /// How a call runs: services for the script's shards, a cancellation token,
-/// a time limit and a fuel budget. With any of the last three the call runs
-/// metered (`otter_core::Budget`): they are checked every few thousand
+/// a time limit, a fuel budget and a value limit. With any of the last four
+/// the call runs metered (`otter_core::Budget`): they are checked every few thousand
 /// instructions, inside loops that never suspend too, and the call runs the
 /// engine's metered form, slower on compute-heavy code. Without them it
 /// runs unmetered.
@@ -189,6 +189,13 @@ pub struct CallOptions {
   /// The most work the call may do, in engine dispatches and VM
   /// instructions; spent, the call fails ([`ToolError::Failed`]).
   pub fuel: Option<u64>,
+  /// The largest value the call may make, print, compare or return, in
+  /// bytes; past it, the call fails. With it `fuel` also pays a unit for each
+  /// byte allocated, so the two together bound what the call holds
+  /// (docs/run-limits.md): set both for a tool you do not trust. Only shards
+  /// known to count what they allocate run under it (docs/run-limits.md §2); a
+  /// call that reaches another fails before it runs.
+  pub value_bytes: Option<usize>,
 }
 
 /// What a call returned.
@@ -307,10 +314,26 @@ impl Tool {
         "the top-level code must only build the definition table: no I/O, waiting or clock".into(),
       ));
     }
+    // It runs before the host can give limits, so under those of `#( )`: a
+    // loop here would never end. Values are limited unless it uses a shard
+    // that does not count them.
+    let limits = otter_core::compose_time::EvalLimits::default();
+    let mut budget = otter_core::Budget {
+      fuel: Some(limits.fuel),
+      ..Default::default()
+    }
+    .start();
+    if compiled.flow.analysis.uncounted_shard().is_none() {
+      budget = budget.limit_values(limits.value_bytes);
+    }
     let id = mesh
       .spawn(&compiled, Var::None)
       .map_err(|e| ToolError::Definition(e.to_string()))?;
-    mesh.run(DEFINITION_TICKS);
+    for _ in 0..DEFINITION_TICKS {
+      if mesh.tick_budgeted(&budget) == 0 {
+        break;
+      }
+    }
     let value = match mesh.take_outcome(id) {
       Some(Outcome::Completed(value)) => value,
       Some(Outcome::Failed(e)) => return Err(ToolError::Definition(e.to_string())),
@@ -320,6 +343,14 @@ impl Tool {
         ));
       }
     };
+    // Written out as JSON, where a small value that shares its parts can be
+    // gigabytes.
+    if otter_core::compose_time::text_size(&value, limits.value_bytes).is_none() {
+      return Err(ToolError::Definition(format!(
+        "the definition is larger than {} bytes",
+        limits.value_bytes
+      )));
+    }
     let (definition, entry) = read_definition(&value)?;
     // The function must accept the call table: compose the call once now.
     let call = call_mesh(&program, &entry, &Services::default())
@@ -381,14 +412,16 @@ impl Tool {
     let services = call_services(&options.services, &input.working_dir)?;
     let (result, log) = otter_core::log::capture(|| self.run(value, options, &services));
     match result {
-      Ok(Var::String(ref s)) => Ok(ToolOutput {
-        text: s.to_string(),
-        log,
-      }),
-      Ok(other) => Ok(ToolOutput {
-        text: otter_core::json::write(&other).unwrap_or_else(|_| other.text()),
-        log,
-      }),
+      Ok(value) => match returned(&value, options.value_bytes) {
+        Some(text) => Ok(ToolOutput { text, log }),
+        None => Err(ToolError::Failed {
+          message: format!(
+            "the call's output is larger than the value limit of {} bytes",
+            options.value_bytes.unwrap_or(usize::MAX)
+          ),
+          log,
+        }),
+      },
       Err(RunError::Failed(message)) => Err(ToolError::Failed { message, log }),
       Err(RunError::Stopped) => Err(ToolError::Stopped { log }),
       Err(RunError::Cancelled) => Err(ToolError::Cancelled { log }),
@@ -404,15 +437,22 @@ impl Tool {
       .map_err(|e| RunError::Input(e.to_string()))?;
     let started = Instant::now();
     let deadline = options.timeout.map(|t| started + t);
-    let budget =
-      (options.cancel.is_some() || deadline.is_some() || options.fuel.is_some()).then(|| {
-        otter_core::Budget {
-          fuel: options.fuel,
-          cancel: options.cancel.clone(),
-          deadline,
-        }
-        .start()
-      });
+    let limited = options.cancel.is_some()
+      || deadline.is_some()
+      || options.fuel.is_some()
+      || options.value_bytes.is_some();
+    let budget = limited.then(|| {
+      let budget = otter_core::Budget {
+        fuel: options.fuel,
+        cancel: options.cancel.clone(),
+        deadline,
+      }
+      .start();
+      match options.value_bytes {
+        Some(bytes) => budget.limit_values(bytes),
+        None => budget,
+      }
+    });
     // A budgeted run stops inside a tick with `Error::Cancelled`: past the
     // deadline that is a time-out.
     let interrupted = || match options.timeout {
@@ -445,21 +485,40 @@ impl Tool {
     match mesh.take_outcome(id) {
       Some(Outcome::Completed(value)) => Ok(value),
       Some(Outcome::Failed(otter_core::Error::Cancelled)) => Err(interrupted()),
-      // Fuel spent: in the engine's step (`out-of-fuel`), or in a charge
-      // shared with compose-time evaluation, worded as one.
-      Some(Outcome::Failed(otter_core::Error::Diagnostic(d)))
-        if d.code == "out-of-fuel" || d.code == "expansion-budget" =>
-      {
+      Some(Outcome::Failed(otter_core::Error::Diagnostic(d))) if d.code == "out-of-fuel" => {
         Err(RunError::Failed(format!(
           "the call ran out of fuel (budget {})",
           options.fuel.unwrap_or(u64::MAX)
         )))
+      }
+      Some(Outcome::Failed(otter_core::Error::Diagnostic(d)))
+        if matches!(d.code, "value-limit" | "uncounted-shard") =>
+      {
+        Err(RunError::Failed(d.message.clone()))
       }
       Some(Outcome::Failed(e)) => Err(RunError::Failed(failure_message(&e))),
       Some(Outcome::Stopped) => Err(RunError::Stopped),
       Some(Outcome::Cancelled) | None => Err(RunError::Cancelled),
     }
   }
+}
+
+/// The text a call returns: a String as it is, another value as JSON, or as
+/// text when it has no JSON form. `None` when that is longer than `most`, which
+/// is found out before any of it is made. (JSON that gets too long before
+/// something without a form comes up is too long.)
+fn returned(value: &Var, most: Option<usize>) -> Option<String> {
+  let within = |length: usize| most.is_none_or(|most| length <= most);
+  if let Var::String(text) = value {
+    return within(text.len()).then(|| text.to_string());
+  }
+  if let Some(most) = most {
+    match otter_core::json::length(value, 0, most) {
+      Ok(length) => length?,
+      Err(_) => otter_core::compose_time::text_length(value, most)?,
+    };
+  }
+  Some(otter_core::json::write(value).unwrap_or_else(|_| value.text()))
 }
 
 /// A call's services: the host's, and unless they hold an [`FsAccess`],
@@ -547,6 +606,12 @@ fn read_definition(value: &Var) -> Result<(ToolDefinition, String), ToolError> {
     Some(p) if p.as_table().is_some() => p.clone(),
     Some(_) => return Err(bad("`definition.parameters` must be a table (JSON Schema)")),
   };
+  let most = otter_core::compose_time::EvalLimits::default().value_bytes;
+  if let Ok(None) = otter_core::json::length(&parameters, 0, most) {
+    return Err(ToolError::Definition(format!(
+      "`definition.parameters` is larger than {most} bytes as JSON"
+    )));
+  }
   let parameters = otter_core::json::write(&parameters)
     .map_err(|e| ToolError::Definition(format!("`definition.parameters`: {e}")))?;
   Ok((

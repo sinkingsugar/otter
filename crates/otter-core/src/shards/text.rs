@@ -9,9 +9,9 @@
 //! `String.FromCodePoints`, `String.CleanUTF8`, `HexToBytes`,
 //! `BytesToInts`, `IntsToBytes`, `String.PadStart`, `String.PadEnd` and
 //! `String.ByteLength`.
-//! All leaf shards. The first group does not run at compose time (not on
-//! the audited list in `compose_time.rs`, its work not charged to the
-//! meter); the second does, charged by size.
+//! All leaf shards, whose work a meter that limits values counts by size.
+//! The first group runs under a value limit but not at compose time
+//! (`compose_time.rs` has a list for each), the second in both.
 //!
 //! Strings are measured in characters, as `Count` does: `Slice` on a
 //! string takes characters, never a part of one. `String.ByteLength` alone
@@ -20,7 +20,9 @@
 use std::sync::Arc;
 
 use super::leaf::{LeafShard, leaf_type};
-use super::values::{Pure, PureOp, fail, meter_bytes, mismatch, one_of, pure_desc};
+use super::values::{
+  Pure, PureOp, fail, meter_bytes, mismatch, one_of, pure_desc, shown, type_shown,
+};
 use super::*;
 use crate::compose_time::Meter;
 use crate::instance::{InstanceCtx, LeafCtx};
@@ -45,7 +47,7 @@ pub static FROM_BASE64: ShardType = leaf_type::<Pure<FromBase64Op>>();
 pub static TO_LEB128: ShardType = leaf_type::<Leb128<ToLeb>>();
 pub static FROM_LEB128: ShardType = leaf_type::<Leb128<FromLeb>>();
 pub static TO_JSON: ShardType = leaf_type::<ToJson>();
-pub static FROM_JSON: ShardType = leaf_type::<Pure<FromJsonOp>>();
+pub static FROM_JSON: ShardType = leaf_type::<FromJson>();
 pub static IS_INT: ShardType = leaf_type::<Pure<IsType<IsIntK>>>();
 pub static IS_FLOAT: ShardType = leaf_type::<Pure<IsType<IsFloatK>>>();
 pub static IS_BOOL: ShardType = leaf_type::<Pure<IsType<IsBoolK>>>();
@@ -156,6 +158,11 @@ impl LeafShard for Join {
   fn activate(sep: &Operand, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
     let sep = text_of(sep, ctx);
     let items = input.as_seq().unwrap_or(&[]);
+    if let Some(meter) = ctx.meter().filter(|m| m.sizes()) {
+      meter.charge(items.len() as u64)?;
+      let texts: usize = items.iter().map(|i| i.as_str().map_or(0, str::len)).sum();
+      meter.allocate(texts.saturating_add(items.len().saturating_mul(sep.len())))?;
+    }
     join(items.iter(), &sep, Var::string).map(Flow::Next)
   }
 }
@@ -171,7 +178,7 @@ pub(crate) fn join<'a, T>(
       let Some(s) = item.as_str() else {
         return Err(fail(
           "String.Join",
-          &format!("element {i} is {}, not a String", item.type_of()),
+          &format!("element {i} is {}, not a String", type_shown(item)),
         ));
       };
       if i > 0 {
@@ -251,6 +258,13 @@ impl LeafShard for Split {
       return Err(fail("String.Split", "the separator is empty"));
     }
     let text = input.as_str().unwrap_or("");
+    if let Some(meter) = ctx.meter().filter(|m| m.sizes()) {
+      // Looked through twice: here, and to split it.
+      meter.read(2 * (text.len() + sep.len()))?;
+      let parts = text.matches(&*sep).count() + 1;
+      let each = std::mem::size_of::<Var>() + 2 * std::mem::size_of::<usize>();
+      meter.allocate(parts.saturating_mul(each).saturating_add(text.len()))?;
+    }
     let parts: Vec<Var> = if c.keep {
       text.split_inclusive(&*sep).map(Var::string).collect()
     } else if let [byte] = *sep.as_bytes()
@@ -358,6 +372,12 @@ impl LeafShard for Replace {
     }
     let replacement = text_of(&c.replacement, ctx);
     let text = input.as_str().unwrap_or("");
+    if let Some(meter) = ctx.meter().filter(|m| m.sizes()) {
+      meter.read(2 * (text.len() + find.len()))?;
+      let found = text.matches(&*find).count();
+      let kept = text.len() - found * find.len();
+      meter.allocate(kept.saturating_add(found.saturating_mul(replacement.len())))?;
+    }
     build_text(|out| {
       let mut rest = text;
       while let Some(at) = find_text(rest, &find) {
@@ -384,6 +404,9 @@ impl LeafShard for Replace {
       && let Some(text) = Arc::get_mut(&mut **text)
     {
       // A text nothing else holds, and as long afterwards.
+      if let Some(meter) = ctx.meter() {
+        meter.read(text.len())?;
+      }
       let mut from = 0;
       while let Some(at) = find_text(&text[from..], find) {
         // SAFETY: a whole text goes where a whole text of its length was,
@@ -486,17 +509,27 @@ impl<K: ProbeKind> LeafShard for TextProbe<K> {
   }
   fn activate(part: &Operand, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
     let part = text_of(part, ctx);
-    Ok(Flow::Next(Var::Bool(K::test(
-      input.as_str().unwrap_or(""),
-      &part,
-    ))))
+    let text = input.as_str().unwrap_or("");
+    if let Some(meter) = ctx.meter() {
+      meter.read(text.len() + part.len())?;
+    }
+    Ok(Flow::Next(Var::Bool(K::test(text, &part))))
   }
 }
 
 // --- String.Trim, String.ToUpper, String.ToLower ---
 
+/// A text of at most `most` bytes for each of the input's is about to be made.
+/// Out of line: a run without a limit keeps its way short.
+#[cold]
+#[inline(never)]
+fn allocate_text(meter: &Meter, most: usize, input: &Var) -> Result<()> {
+  meter.allocate(most * input.as_str().map_or(0, str::len))
+}
+
 macro_rules! string_op {
-  ($op:ident, $name:literal, $summary:literal, $help:literal, |$s:ident| $body:expr
+  // `$most`: how many bytes one of the input's can become.
+  ($op:ident, $name:literal, $summary:literal, $help:literal, most $most:literal, |$s:ident| $body:expr
    $(, in place: $change:expr)?) => {
     pub struct $op;
     impl PureOp for $op {
@@ -509,6 +542,9 @@ macro_rules! string_op {
       );
       fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
         one_of(input, STRING, Type::string())
+      }
+      fn meter(input: &Var, meter: &Meter) -> Result<()> {
+        allocate_text(meter, $most, input)
       }
       fn apply(input: &Var) -> Result<Var> {
         let $s: &str = input
@@ -537,6 +573,7 @@ string_op!(
   "String.Trim",
   "Removes whitespace from both ends of a string.",
   "Whitespace as Unicode defines it.",
+  most 1,
   |s| Ok(Var::string(s.trim()))
 );
 string_op!(
@@ -544,6 +581,7 @@ string_op!(
   "String.ToUpper",
   "Converts a string to upper case.",
   "Unicode case mapping (`ß` becomes `SS`).",
+  most 3,
   |s| if s.is_ascii() {
     build_text(|out| {
       out.push_str(s);
@@ -560,6 +598,7 @@ string_op!(
   "String.ToLower",
   "Converts a string to lower case.",
   "Unicode case mapping.",
+  most 3,
   |s| if s.is_ascii() {
     build_text(|out| {
       out.push_str(s);
@@ -576,6 +615,7 @@ string_op!(
   "String.EncodeURI",
   "Percent-encodes a string for use in a URL component.",
   "Every byte of the UTF-8 text except the unreserved characters (`A`-`Z`, `a`-`z`, `0`-`9`, `-`, `_`, `.`, `~`) becomes `%XX`, as 1.x does: a query value or a path segment.",
+  most 3,
   |s| Ok(Var::from_string(Arc::from(encode_uri(s))))
 );
 string_op!(
@@ -583,6 +623,7 @@ string_op!(
   "String.DecodeURI",
   "Decodes a percent-encoded string.",
   "`%XX` becomes the byte it names and `+` stays `+`; the result must be UTF-8, and a `%` not followed by two hex digits is an error.",
+  most 1,
   |s| decode_uri(s)
     .map(|d| Var::from_string(Arc::from(d)))
     .map_err(|e| fail("String.DecodeURI", &e))
@@ -686,7 +727,7 @@ impl LeafShard for Slice {
       Var::Int(i) => Ok(i),
       other => Err(fail(
         "Slice",
-        &format!("index is {}, not an Int", other.type_of()),
+        &format!("index is {}, not an Int", type_shown(&other)),
       )),
     };
     let from = int(&c.from)?;
@@ -706,10 +747,15 @@ impl LeafShard for Slice {
       let end = to.map_or(len, at).max(start);
       start..end
     };
+    let allocate = |bytes: usize| ctx.meter().map_or(Ok(()), |meter| meter.allocate(bytes));
     Ok(Flow::Next(match input {
       Var::String(s) => {
+        if let Some(meter) = ctx.meter() {
+          meter.read(2 * s.len())?;
+        }
         let chars = s.chars().count();
         let r = range(chars);
+        allocate(s.len().min(4 * r.len()))?;
         Var::from_string(Arc::from(
           s.chars()
             .skip(r.start)
@@ -717,8 +763,16 @@ impl LeafShard for Slice {
             .collect::<String>(),
         ))
       }
-      Var::Seq(items) => Var::seq(items[range(items.len())].to_vec()),
-      Var::Bytes(b) => Var::bytes(&b[range(b.len())]),
+      Var::Seq(items) => {
+        let r = range(items.len());
+        allocate(r.len() * std::mem::size_of::<Var>())?;
+        Var::seq(items[r].to_vec())
+      }
+      Var::Bytes(b) => {
+        let r = range(b.len());
+        allocate(r.len())?;
+        Var::bytes(&b[r])
+      }
       _ => return Err(fail("Slice", "input type mismatch")),
     }))
   }
@@ -740,6 +794,15 @@ impl PureOp for BytesJoinOp {
   fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
     one_of(input, SEQ, Type::bytes())
   }
+  fn meter(input: &Var, meter: &Meter) -> Result<()> {
+    if !meter.sizes() {
+      return Ok(());
+    }
+    let items = input.as_seq().unwrap_or(&[]);
+    meter.charge(items.len() as u64)?;
+    let bytes = items.iter().map(|i| i.as_bytes().map_or(0, <[u8]>::len));
+    meter.allocate(bytes.sum())
+  }
   fn apply(input: &Var) -> Result<Var> {
     let items = input.as_seq().unwrap_or(&[]);
     let mut out = Vec::new();
@@ -747,7 +810,7 @@ impl PureOp for BytesJoinOp {
       let Some(b) = item.as_bytes() else {
         return Err(fail(
           "Bytes.Join",
-          &format!("element {i} is {}, not Bytes", item.type_of()),
+          &format!("element {i} is {}, not Bytes", type_shown(item)),
         ));
       };
       out.extend_from_slice(b);
@@ -832,6 +895,13 @@ impl PureOp for ToBase64Op {
   fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
     one_of(input, ENCODED, Type::string())
   }
+  fn meter(input: &Var, meter: &Meter) -> Result<()> {
+    let bytes = match input {
+      Var::Bytes(b) => b.len(),
+      other => other.as_str().map_or(0, str::len),
+    };
+    meter.allocate(bytes.div_ceil(3) * 4)
+  }
   fn apply(input: &Var) -> Result<Var> {
     let bytes = match input {
       Var::Bytes(b) => &b[..],
@@ -855,6 +925,9 @@ impl PureOp for FromBase64Op {
   );
   fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
     one_of(input, STRING, Type::bytes())
+  }
+  fn meter(input: &Var, meter: &Meter) -> Result<()> {
+    meter.allocate(input.as_str().map_or(0, str::len))
   }
   fn apply(input: &Var) -> Result<Var> {
     let text = input.as_str().unwrap_or("");
@@ -881,6 +954,10 @@ pub trait LebDirection: 'static {
   const DESC: ShardDesc;
   const INPUT: &'static [TypeName];
   fn output() -> Type;
+  /// How many bytes `apply` makes.
+  fn makes(_signed: bool, _input: &Var) -> usize {
+    0
+  }
   fn apply(signed: bool, input: &Var) -> Result<Var>;
 }
 
@@ -899,6 +976,17 @@ impl LebDirection for ToLeb {
   const INPUT: &'static [TypeName] = &[TypeName::Int];
   fn output() -> Type {
     Type::bytes()
+  }
+  fn makes(signed: bool, input: &Var) -> usize {
+    let Var::Int(i) = *input else {
+      return 0;
+    };
+    // The bits that say something, and one for the sign.
+    let bits = match signed {
+      true => 65 - (i ^ (i >> 63)).leading_zeros(),
+      false => (64 - i.leading_zeros()).max(1),
+    };
+    bits.div_ceil(7) as usize
   }
   fn apply(signed: bool, input: &Var) -> Result<Var> {
     let Var::Int(i) = *input else {
@@ -1001,7 +1089,10 @@ impl<D: LebDirection> LeafShard for Leb128<D> {
       output: D::output(),
     })
   }
-  fn activate(signed: &bool, _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+  fn activate(signed: &bool, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    if let Some(meter) = ctx.meter() {
+      meter.allocate(D::makes(*signed, input))?;
+    }
     D::apply(*signed, input).map(Flow::Next)
   }
 }
@@ -1047,11 +1138,11 @@ impl LeafShard for ToJson {
       output: Type::string(),
     })
   }
-  fn activate(indent: &usize, _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
-    let text = if *indent == 0 {
-      crate::json::write(input)
-    } else {
-      crate::json::write_pretty(input, *indent)
+  fn activate(indent: &usize, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    let text = match ctx.meter().filter(|m| m.sizes()) {
+      Some(meter) => crate::json::write_metered(input, *indent, meter)?,
+      None if *indent == 0 => crate::json::write(input),
+      None => crate::json::write_pretty(input, *indent),
     };
     text
       .map(|t| Flow::Next(Var::from_string(Arc::from(t))))
@@ -1059,8 +1150,10 @@ impl LeafShard for ToJson {
   }
 }
 
-pub struct FromJsonOp;
-impl PureOp for FromJsonOp {
+pub struct FromJson;
+impl LeafShard for FromJson {
+  type Compiled = ();
+  no_state!(());
   const DESC: ShardDesc = pure_desc(
     "FromJson",
     crate::shard_doc!("Parses JSON text into a value."),
@@ -1070,11 +1163,21 @@ impl PureOp for FromJsonOp {
     InputDesc::Types(STRING),
     OutputDesc::Fixed(TypeName::Any),
   );
-  fn output(input: Type) -> std::result::Result<Type, &'static [TypeName]> {
-    one_of(input, STRING, Type::any())
+  fn compose(_: &Args, ctx: &mut ComposeCtx<'_>) -> Result<Composed<()>> {
+    input_one_of(ctx, Self::DESC.name, STRING)?;
+    Ok(Composed {
+      compiled: (),
+      output: Type::any(),
+    })
   }
-  fn apply(input: &Var) -> Result<Var> {
-    crate::json::parse(input.as_str().unwrap_or("")).map_err(|e| fail("FromJson", &e))
+  fn activate(_: &(), _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    let text = input.as_str().unwrap_or("");
+    let value = match ctx.meter().filter(|m| m.sizes()) {
+      // What the values take shows as they are read.
+      Some(meter) => crate::json::parse_metered(text, meter)?,
+      None => crate::json::parse(text),
+    };
+    value.map(Flow::Next).map_err(|e| fail("FromJson", &e))
   }
 }
 
@@ -1118,6 +1221,9 @@ impl<K: IsKind> PureOp for IsType<K> {
   fn output(_: Type) -> std::result::Result<Type, &'static [TypeName]> {
     Ok(Type::bool())
   }
+  fn meter(input: &Var, meter: &Meter) -> Result<()> {
+    super::values::meter_elements(input, meter)
+  }
   fn apply(input: &Var) -> Result<Var> {
     Ok(Var::Bool(K::TARGET.to_type().admits(input)))
   }
@@ -1146,7 +1252,11 @@ impl LeafShard for Fail {
       output: Type::never(),
     })
   }
-  fn activate(_: &(), _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+  fn activate(_: &(), _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    // The message is the program's own: whole, and paid for.
+    if let Some(meter) = ctx.meter() {
+      meter.allocate(input.as_str().map_or(0, str::len))?;
+    }
     Err(Error::Activation(input.text()))
   }
 }
@@ -1181,7 +1291,7 @@ pub fn sort_order(a: &Var, b: &Var) -> Result<std::cmp::Ordering> {
     }
     _ => Err(fail(
       "Sort",
-      &format!("cannot order {} against {}", a.type_of(), b.type_of()),
+      &format!("cannot order {} against {}", type_shown(a), type_shown(b)),
     )),
   }
 }
@@ -1248,7 +1358,16 @@ impl LeafShard for Sort {
       output: input,
     })
   }
-  fn activate(desc: &bool, _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+  fn activate(desc: &bool, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    if let Some(meter) = ctx.meter().filter(|m| m.sizes()) {
+      let count = input.as_seq().map_or(0, <[Var]>::len);
+      // An element takes part in some log n comparisons, each at most as long
+      // as it is; and the sort has room for the elements of its own.
+      let rounds = u64::from(usize::BITS - count.leading_zeros()) + 1;
+      let bytes = meter.traverse(input)? / crate::compose_time::TRAVERSAL_BYTES;
+      meter.charge((bytes as u64).saturating_mul(rounds))?;
+      meter.allocate(count.saturating_mul(std::mem::size_of::<Var>()))?;
+    }
     let mut items = input.as_seq().unwrap_or(&[]).to_vec();
     let mut error = None;
     items.sort_by(|a, b| {
@@ -1364,7 +1483,10 @@ impl PureOp for FromCodePointsOp {
         None => {
           return Err(fail(
             "String.FromCodePoints",
-            &format!("element {i} ({item}) is not a Unicode scalar value"),
+            &format!(
+              "element {i} ({}) is not a Unicode scalar value",
+              shown(item)
+            ),
           ));
         }
       }
@@ -1506,7 +1628,7 @@ impl PureOp for IntsToBytesOp {
         _ => {
           return Err(fail(
             "IntsToBytes",
-            &format!("element {i} ({item}) is not a byte (0 to 255)"),
+            &format!("element {i} ({}) is not a byte (0 to 255)", shown(item)),
           ));
         }
       }
@@ -1610,7 +1732,7 @@ impl<const END: bool> LeafShard for Pad<END> {
       other => {
         return Err(fail(
           Self::NAME,
-          &format!("width is {}, not an Int", other.type_of()),
+          &format!("width is {}, not an Int", type_shown(&other)),
         ));
       }
     };
@@ -1702,6 +1824,18 @@ mod tests {
     assert_eq!(to(true, 63).as_bytes(), Some(&[0x3f][..]));
     assert_eq!(to(true, 64).as_bytes(), Some(&[0xc0, 0x00][..]));
     assert!(ToLeb::apply(false, &Var::Int(-1)).is_err());
+    for shift in 0..64 {
+      for i in [1i64 << shift, (1i64 << shift).wrapping_sub(1), -1 << shift] {
+        for signed in [true, false] {
+          let Ok(bytes) = ToLeb::apply(signed, &Var::Int(i)) else {
+            assert!(!signed && i < 0);
+            continue;
+          };
+          let made = ToLeb::makes(signed, &Var::Int(i));
+          assert_eq!(bytes.as_bytes().map(<[u8]>::len), Some(made), "{i}");
+        }
+      }
+    }
     for i in [0, 1, 127, 128, 300, i64::MAX] {
       assert_eq!(from(false, &to(false, i)), Var::Int(i));
     }
