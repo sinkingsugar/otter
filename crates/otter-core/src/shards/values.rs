@@ -593,7 +593,8 @@ impl LeafShard for ParseInt {
     match i64::from_str_radix(s.trim(), *base) {
       Ok(i) => Ok(Flow::Next(Var::Int(i))),
       Err(_) => Err(Error::Activation(format!(
-        "ParseInt: {s:?} is not an Int in base {base}"
+        "ParseInt: {} is not an Int in base {base}",
+        quoted(s)
       ))),
     }
   }
@@ -712,6 +713,31 @@ pub(crate) fn one_of(
   } else {
     Err(accepted)
   }
+}
+
+/// How much of a value a message shows, in characters.
+const SHOWN: usize = 200;
+
+/// A text for a message, in quotes; the start of a long one.
+#[cold]
+pub(crate) fn quoted(text: &str) -> String {
+  match text.char_indices().nth(SHOWN) {
+    None => format!("{text:?}"),
+    Some((end, _)) => format!("{:?}… ({} bytes)", &text[..end], text.len()),
+  }
+}
+
+/// A value for a message; the start of a long one.
+#[cold]
+pub(crate) fn shown(value: &Var) -> String {
+  let mut text = value.to_string();
+  if let Some((end, _)) = text.char_indices().nth(SHOWN) {
+    let bytes = text.len();
+    text.truncate(end);
+    text.shrink_to_fit();
+    text += &format!("… ({bytes} bytes)");
+  }
+  text
 }
 
 pub(crate) fn fail(name: &str, what: &str) -> Error {
@@ -1068,7 +1094,7 @@ impl PureOp for ToIntOp {
       Var::Bool(b) => i64::from(*b),
       Var::String(s) => match decimal(s).or_else(|| s.trim().parse().ok()) {
         Some(i) => i,
-        None => return Err(fail("ToInt", &format!("{s:?} is not an Int"))),
+        None => return Err(fail("ToInt", &format!("{} is not an Int", quoted(s)))),
       },
       _ => return Err(fail("ToInt", "input type mismatch")),
     }))
@@ -1097,7 +1123,7 @@ impl PureOp for ToFloatOp {
       Var::Bool(b) => f64::from(u8::from(*b)),
       Var::String(s) => match float_of(s) {
         Some(f) => f,
-        None => return Err(fail("ToFloat", &format!("{s:?} is not a Float"))),
+        None => return Err(fail("ToFloat", &format!("{} is not a Float", quoted(s)))),
       },
       _ => return Err(fail("ToFloat", "input type mismatch")),
     }))
@@ -1125,7 +1151,7 @@ impl PureOp for ParseFloatOp {
     match input {
       Var::String(s) => match float_of(s) {
         Some(f) => Ok(Var::Float(f)),
-        None => Err(fail("ParseFloat", &format!("{s:?} is not a Float"))),
+        None => Err(fail("ParseFloat", &format!("{} is not a Float", quoted(s)))),
       },
       _ => Err(fail("ParseFloat", "input is not a string")),
     }

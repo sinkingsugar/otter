@@ -6,7 +6,7 @@
 
 use super::leaf::{LeafShard, leaf_type};
 use super::values::{
-  Narrowing, Pure, PureOp, comparable, expect_type, fail, one_of, pure_desc, values_equal,
+  Narrowing, Pure, PureOp, comparable, expect_type, fail, one_of, pure_desc, shown, values_equal,
 };
 use super::*;
 use crate::compose_time::Meter;
@@ -340,10 +340,10 @@ impl<const EQUAL: bool> LeafShard for Assert<EQUAL> {
 #[cold]
 pub(crate) fn assertion_failed(equal: bool, input: &Var, value: &Var) -> Error {
   if equal {
-    let message = format!("expected {value}, got {input}");
+    let message = format!("expected {}, got {}", shown(value), shown(input));
     fail(Assert::<true>::NAME, &message)
   } else {
-    let message = format!("expected anything but {value}");
+    let message = format!("expected anything but {}", shown(value));
     fail(Assert::<false>::NAME, &message)
   }
 }

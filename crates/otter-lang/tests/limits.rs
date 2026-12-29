@@ -66,9 +66,10 @@ fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// What a run may hold, as docs/run-limits.md §3 says: so many bytes for each
-/// unit of fuel spent, and a little whatever it does.
+/// unit of fuel spent, twice the value limit for what is printed to compare
+/// or to say what is wrong (tested with 64 KiB), and a little whatever it does.
 const PER_UNIT: usize = 4;
-const ANYWAY: usize = 64 << 10;
+const ANYWAY: usize = (64 << 10) + 2 * (64 << 10);
 
 fn load(text: &str) -> Program {
   let catalog = Catalog::new(&[shards::CATALOG, &[&host::CATCHES]]).expect("the core catalog");
@@ -148,12 +149,12 @@ fn greedy() -> Vec<(&'static str, String)> {
     ("small lists kept", list("[1]")),
     ("lists grown by one and kept", "[] | Var(all) Repeat({ [] | Var(s) 1 | Push(s) s | Push(all) } forever: true)".into()),
     ("a list extended by itself", "[1 2] | Var(s) Repeat({ s | Extend(s) } times: 50)".into()),
-    ("a list pushed to while shared", "[1 2] | Var(s) Repeat({ s = held 1 | Push(s) } forever: true)".into()),
+    ("a list pushed to while shared", "[1 2] | Var(s) Repeat({ s = held 1 | Push(s) held | Count } forever: true)".into()),
     ("a list read from the front", "[0] | Var(s) Repeat({ 1 | Push(s) } times: 1500) Repeat({ 1 | Push(s) PopFront(s) } forever: true)".into()),
     ("records kept", list("{a: 1 b: 2.0 c: \"x\"}")),
     ("records that hold the last", "none | ToAny | Var(v) Repeat({ {a: v b: 1} | ToAny | Update(v) } times: 100)".into()),
     ("a table grown", "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } forever: true)".into()),
-    ("a table changed while shared", "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } times: 900) Repeat({ t = held 1 | Update(t \"5\") } forever: true)".into()),
+    ("a table changed while shared", "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } times: 900) Repeat({ t = held 1 | Update(t \"5\") held | Count } forever: true)".into()),
     ("lists of lists printed", format!("{tree} v | ToString")),
     ("lists of lists in a text", format!("{tree} f\"{{v}}\"")),
     ("lists of lists compared", format!("{tree} v | Is(v)")),
@@ -238,6 +239,18 @@ fn greedy() -> Vec<(&'static str, String)> {
       "a json text too large as a value",
       r#""[[]" | Var(s) Repeat({ ",[]" | AppendTo(s) } times: 4000) "]" | AppendTo(s) s | FromJson"#,
     ),
+    (
+      "a failure that quotes a text",
+      r#""01" | HexToBytes | BytesToString = c "" | String.PadEnd(width: 60000 with: c) | ToInt"#,
+    ),
+    (
+      "a failure that is a text",
+      r#""a" | String.PadEnd(width: 60000) | Fail"#,
+    ),
+    (
+      "a failure that shows two values",
+      r#"1 | ToAny | Var(v) Repeat({ [v v] | ToAny | Update(v) } times: 10) [v 1] | Assert.Is([v 2])"#,
+    ),
     // Shards nobody looked at yet, or that cannot be counted: refused, not
     // run.
     ("Log", r#""x" | Log"#),
@@ -281,9 +294,11 @@ fn greedy_programs_end_within_their_bound() {
         let started = std::time::Instant::now();
         let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
         let code = limit(&outcome);
+        // Two fail by themselves, and what they say is held too.
+        let fails = name.starts_with("a failure");
         assert_eq!(
           (code.is_some(), code == Some("uncounted-shard")),
-          (true, refused),
+          (!fails, refused),
           "{name}, flat {flat}: {:.300}",
           format!("{outcome:?}")
         );
@@ -305,6 +320,142 @@ fn greedy_programs_end_within_their_bound() {
     }
   }
   println!("the most for a unit: {:.2} bytes, {}", worst.0, worst.1);
+}
+
+/// What an operation costs under a value limit goes by the size of what it
+/// reads, copies or makes: on something a hundred times as large it costs so
+/// much more for each element or byte, on the flat stack and on frames. The
+/// bound on memory does not show it for work that leaves nothing behind.
+#[test]
+fn an_operation_is_paid_for_by_its_size() {
+  let list = "[] | Var(s) Repeat({ 1 | Push(s) } times: SIZE)";
+  let table =
+    "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = q i | Update(t q) Math.Inc(i) } times: SIZE)";
+  let text = "\"a\" | String.PadEnd(width: SIZE) = k {} | Var(t) 1 | Update(t k)";
+  // What is done, on what, and the least it costs for each.
+  let cases = [
+    (
+      "a list copied to be pushed to",
+      list,
+      "s = held 1 | Push(s) held | Count",
+      32.0,
+    ),
+    (
+      "a list copied to be changed",
+      list,
+      "s = held PopFront(s) 1 | Push(s) held | Count",
+      32.0,
+    ),
+    (
+      "a table copied to be set",
+      table,
+      "t = held 1 | Update(t \"5\") held | Count",
+      48.0,
+    ),
+    (
+      "a list made",
+      "1 | Var(n)",
+      "[ITEMS] = made made | Count",
+      32.0,
+    ),
+    ("a list sorted", list, "s | Sort", 40.0),
+    ("a list reversed", list, "s | Reverse", 32.0),
+    ("a list compared", list, "s = other s | Is(other)", 2.0),
+    ("a list narrowed", list, "s | ToAny | ExpectIntSeq", 1.0),
+    ("a list asked for its type", list, "s | ToAny | IsSeq", 1.0),
+    (
+      "a list asked for with a default",
+      &format!("{list} s | ToAny | Var(any)"),
+      "Get(any default: 1)",
+      1.0,
+    ),
+    (
+      "a list as an element",
+      list,
+      "[s] = holds holds | Count",
+      1.0,
+    ),
+    ("a table gone through", table, "t | Map({ToAny})", 48.0),
+    ("a text looked up", text, "t | Take(k)", 1.0 / 16.0),
+    (
+      "a text looked up and used",
+      text,
+      "t | Take(k) | ExpectInt",
+      1.0 / 16.0,
+    ),
+    (
+      "a text looked up with a default",
+      text,
+      "Get(t k default: 2)",
+      1.0 / 16.0,
+    ),
+    ("a text set as a key", text, "1 | Update(t k)", 1.0 / 16.0),
+    (
+      "a table with long keys gone through",
+      text,
+      "t | Map({ToAny})",
+      1.0 / 16.0,
+    ),
+    ("a text counted", text, "k | Count", 1.0 / 16.0),
+    (
+      "a text looked into",
+      text,
+      "k | String.Contains(\"b\")",
+      1.0 / 16.0,
+    ),
+    ("a text split", text, "k | String.Split(\"b\")", 1.0),
+    (
+      "a text replaced in",
+      text,
+      "k | String.Replace(\"b\" \"cc\")",
+      1.0,
+    ),
+    ("a text as json", text, "k | ToJson", 1.0),
+    ("json read", text, "[k] | ToJson | FromJson", 2.0),
+    (
+      "a call that lets go of its slots",
+      "",
+      "0 | Wide",
+      1.0 / 16.0,
+    ),
+  ];
+  let spent = |setup: &str, op: &str, size: usize, times: usize, flat: bool| {
+    let slots: String = (0..size).map(|i| format!("t | Var(v{i}) ")).collect();
+    let text = format!(
+      "@fn(Wide input: Int output: Int params: {{}} {{ = n  n | When({{IsMore(1000000)}} {{ n | ToString = t {slots} }})  n | If({{IsLessEqual(0)}} {{0}} {{ n | Math.Subtract(1) | Wide }}) }})
+@fn(Main input: None output: Any params: {{}} {{ {setup} Repeat({{ {op} }} times: {times}) none | ToAny }})"
+    );
+    let text = text
+      .replace("SIZE", &size.to_string())
+      .replace("ITEMS", &"n ".repeat(size));
+    let (mut mesh, wire) = compiled(&load(&text), 64).unwrap_or_else(|e| panic!("{op}: {e}"));
+    mesh.set_flat_calls(flat);
+    let budget = fuel(1 << 40).limit_values(1 << 30);
+    let outcome = run(&mut mesh, &wire, &budget);
+    assert!(
+      matches!(outcome, Outcome::Completed(_)),
+      "{op}: {outcome:?}"
+    );
+    budget.fuel_used()
+  };
+  for (name, setup, op, least) in cases {
+    for flat in [true, false] {
+      let each = |size| {
+        // What is done once, whatever the times, cancels out.
+        let (few, more) = (
+          spent(setup, op, size, 2, flat),
+          spent(setup, op, size, 6, flat),
+        );
+        (more - few) as f64 / 4.0
+      };
+      let (small, large) = (16, 1600);
+      let extra = (each(large) - each(small)) / (large - small) as f64;
+      assert!(
+        extra >= least * 0.98,
+        "{name}, flat {flat}: {extra} for each, not {least}"
+      );
+    }
+  }
 }
 
 /// Without a value limit the same programs would take what there is: that the
@@ -347,10 +498,10 @@ fn a_tree_of_kept_frames_is_paid_for() {
 #[test]
 #[cfg_attr(miri, ignore = "millions of instructions")]
 fn wide_calls_are_paid_for() {
-  let slots: String = (0..3000).map(|i| format!("n | Var(v{i}) ")).collect();
+  let slots: String = (0..3000).map(|i| format!("t | Var(v{i}) ")).collect();
   let text = |call: &str| {
     format!(
-      "@fn(Wide input: Int output: Int params: {{}} {{ = n  n | When({{IsMore(1000000)}} {{ {slots} }})  n | If({{IsLessEqual(0)}} {{0}} {{ n | Math.Subtract(1) | Wide }}) }})
+      "@fn(Wide input: Int output: Int params: {{}} {{ = n  n | When({{IsMore(1000000)}} {{ n | ToString = t {slots} }})  n | If({{IsLessEqual(0)}} {{0}} {{ n | Math.Subtract(1) | Wide }}) }})
 @fn(Main input: None output: Any params: {{}} {{ {call}  none | ToAny }})"
     )
   };
