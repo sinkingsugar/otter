@@ -719,7 +719,8 @@ pub(crate) enum Audit {
   /// when it was made.
   Fixed,
   /// Something, unless what it finds owns no storage: `vm::slow` charges it
-  /// before it is done, and the loop leaves it to that.
+  /// before it is done. The loop leaves it to that, or, in a simple case,
+  /// charges the same by itself (`vm::counted`).
   Counts,
   /// The same, for looking up a long key.
   CountsKey,
@@ -799,6 +800,7 @@ pub(crate) fn audit(code: Code) -> Audit {
     | Code::ArithRest
     | Code::Compare
     | Code::TakeSlotLent
+    | Code::Element
     | Code::Site
     | Code::Body
     | Code::End
@@ -819,7 +821,6 @@ pub(crate) fn audit(code: Code) -> Audit {
     | Code::ToText
     | Code::Count
     | Code::Expect
-    | Code::Element
     | Code::Leaf
     | Code::Generic
     | Code::Make

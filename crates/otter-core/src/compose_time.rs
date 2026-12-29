@@ -90,6 +90,15 @@ impl RunBudget {
     self
   }
 
+  /// Has every instruction that counts done in full, where the VM's loop
+  /// counts the simple cases by itself: the reference that is tested against,
+  /// which spends the same. Not a stable API.
+  #[doc(hidden)]
+  pub fn count_in_full(mut self) -> RunBudget {
+    self.meter.in_full = true;
+    self
+  }
+
   /// Whether values are limited.
   pub(crate) fn limits_values(&self) -> bool {
     self.meter.sizes
@@ -202,6 +211,8 @@ pub struct Meter {
   /// Whether values are limited and charged by size: always in an
   /// evaluation, in a budgeted run with [`RunBudget::limit_values`].
   sizes: bool,
+  /// The VM's loop counts nothing by itself (`RunBudget::count_in_full`).
+  in_full: bool,
   /// The most the flat stack took so far, which is paid for; 0 before the
   /// run's first call there.
   stack: Cell<usize>,
@@ -229,6 +240,7 @@ impl Meter {
       largest: Cell::new(0),
       interrupt: None,
       sizes: true,
+      in_full: false,
       stack: Cell::new(0),
       stop: Cell::new(limits.fuel),
       locating: false,
@@ -282,6 +294,12 @@ impl Meter {
 
   pub(crate) fn limits(&self) -> &EvalLimits {
     &self.limits
+  }
+
+  /// Whether the VM's loop may count the simple cases by itself: in a run that
+  /// limits values. An evaluation also records the largest value.
+  pub(crate) fn counts_in_loop(&self) -> bool {
+    self.sizes && self.interrupt.is_some() && !self.in_full
   }
 
   /// Spends `units` of fuel; past the budget, every further charge fails
@@ -622,18 +640,6 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
   let mut walk = Walk::new(value);
   while let Some((v, _)) = walk.next() {
     size += match v {
-      Var::None | Var::Bool(_) => 5,
-      Var::Int(_) => 20,
-      // The longest shortest form of an f64, exponent included.
-      Var::Float(_) => 32,
-      Var::Float2(_) => 8 + 2 * 33,
-      Var::Float3(_) => 8 + 3 * 33,
-      Var::Float4(_) => 8 + 4 * 33,
-      Var::String(s) => s.len(),
-      // `@bytes(`, two digits a byte, `)`.
-      Var::Bytes(b) => 8 + 2 * b.len(),
-      // `Type.Name#id`, a 20-digit id at most.
-      Var::Object(o) => o.object_type().name.len() + 21,
       Var::Seq(items) => 2 + items.len(),
       Var::Table(table) => {
         let mut keys = 2;
@@ -645,6 +651,7 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
         }
         keys
       }
+      v => flat_size(v).expect("nothing in it"),
     };
     if size > cap {
       return None;
@@ -652,6 +659,27 @@ pub fn text_size(value: &Var, cap: usize) -> Option<usize> {
     walk.enter(v);
   }
   Some(size)
+}
+
+/// `text_size` of a value that holds no others; `None` of a sequence or a
+/// table.
+#[inline]
+pub(crate) fn flat_size(value: &Var) -> Option<usize> {
+  Some(match value {
+    Var::None | Var::Bool(_) => 5,
+    Var::Int(_) => 20,
+    // The longest shortest form of an f64, exponent included.
+    Var::Float(_) => 32,
+    Var::Float2(_) => 8 + 2 * 33,
+    Var::Float3(_) => 8 + 3 * 33,
+    Var::Float4(_) => 8 + 4 * 33,
+    Var::String(s) => s.len(),
+    // `@bytes(`, two digits a byte, `)`.
+    Var::Bytes(b) => 8 + 2 * b.len(),
+    // `Type.Name#id`, a 20-digit id at most.
+    Var::Object(o) => o.object_type().name.len() + 21,
+    Var::Seq(_) | Var::Table(_) => return None,
+  })
 }
 
 /// A depth-first walk over a value that keeps one iterator per level open,

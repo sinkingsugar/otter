@@ -877,6 +877,12 @@ fn compare(seed: u64, seen: &mut Seen) {
     seen.alike += 1;
     seen.failed += u64::from(with.0.contains("Failed"));
     let spent = roomy.fuel_used();
+    // The loop counts the simple cases by itself what counting them in full
+    // comes to.
+    let in_full = fuel(ROOM).limit_values(ROOM as usize).count_in_full();
+    let full = go(&in_full);
+    assert_eq!(full, (None, with.clone()), "seed {seed}, in full\n{text}");
+    assert_eq!(in_full.fuel_used(), spent, "seed {seed}, in full\n{text}");
     let within = |held: usize, spent: u64| {
       let bound = PER_UNIT * spent as usize + ANYWAY;
       assert!(held <= bound, "seed {seed}: {held} for {spent}\n{text}");
@@ -893,6 +899,16 @@ fn compare(seed: u64, seen: &mut Seen) {
         Some(code) => assert_ne!(code, "uncounted-shard", "seed {seed}\n{text}"),
       }
       within(held, units);
+      let most = if i % 2 == 0 { 256 } else { 1 << 24 };
+      let in_full = fuel(units).limit_values(most).count_in_full();
+      assert_eq!(go(&in_full), (ended, got), "seed {seed}, {units}\n{text}");
+      if ended != Some("out-of-fuel") {
+        assert_eq!(
+          in_full.fuel_used(),
+          tight.fuel_used(),
+          "seed {seed}, {units}\n{text}"
+        );
+      }
       seen.cut += 1;
     }
     // And the mesh is as good as before.
