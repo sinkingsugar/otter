@@ -143,7 +143,7 @@ fn greedy() -> Vec<(&'static str, String)> {
     ("a text appended to itself", "\"aaaaaaaa\" | Var(s) Repeat({ s | AppendTo(s) } times: 50)".into()),
     ("a text put before itself", "\"aaaaaaaa\" | Var(s) Repeat({ s | PrependTo(s) } times: 50)".into()),
     ("texts kept", "\"\" | Var(t) [] | Var(s) Repeat({ \"b\" | AppendTo(t) t | Push(s) } forever: true)".into()),
-    ("a text padded", "\"a\" | String.PadEnd(width: 1000000000000)".into()),
+    ("a text padded", "\"a\" | String.PadEnd(width: 1000000000)".into()),
     ("bytes as hex, again", "\"aaaaaaaa\" | Var(s) Repeat({ s | ToHex | Update(s) } times: 50)".into()),
     ("a list pushed to", list("1")),
     ("small lists kept", list("[1]")),
@@ -748,8 +748,8 @@ struct Seen {
   worst: f64,
 }
 
-/// Programs that spend more than this are left out.
-const WHOLE: u64 = 100_000;
+/// Programs that need more than this, in fuel or in one value, are left out.
+const ROOM: u64 = 16 << 20;
 
 /// A generated program with a value limit it does not reach and without: the
 /// same value or failure and the same mesh, in each way it can run. Then with
@@ -774,15 +774,17 @@ fn compare(seed: u64, seen: &mut Seen) {
       };
       (limit(&outcome), (shown, mesh.get_var("m")))
     };
-    let free = fuel(WHOLE);
-    let (ended, without) = go(&free);
+    // With the limits first: some programs double a text in loops inside
+    // loops, and would take all the memory there is without.
+    let roomy = fuel(ROOM).limit_values(ROOM as usize);
+    let ((ended, with), held) = peak(|| go(&roomy));
     if ended.is_some() {
       seen.long += 1;
       break;
     }
-    let roomy = fuel(1 << 40).limit_values(1 << 30);
-    let ((ended, with), held) = peak(|| go(&roomy));
-    assert_eq!(ended, None, "seed {seed}: {with:?}\n{text}");
+    let free = fuel(ROOM);
+    let (ended, without) = go(&free);
+    assert_eq!(ended, None, "seed {seed}: {without:?}\n{text}");
     assert_eq!(with, without, "seed {seed}, flat {flat}, {literal}\n{text}");
     seen.alike += 1;
     seen.failed += u64::from(with.0.contains("Failed"));
@@ -796,7 +798,7 @@ fn compare(seed: u64, seen: &mut Seen) {
     let cuts = if cfg!(miri) { 2 } else { 12 };
     for i in 1..cuts {
       let units = spent * i / cuts;
-      let tight = fuel(units).limit_values(if i % 2 == 0 { 256 } else { 1 << 30 });
+      let tight = fuel(units).limit_values(if i % 2 == 0 { 256 } else { 1 << 24 });
       let ((ended, got), held) = peak(|| go(&tight));
       match ended {
         None => assert!(got.0.contains("Failed"), "seed {seed}: {got:?}\n{text}"),
@@ -806,7 +808,7 @@ fn compare(seed: u64, seen: &mut Seen) {
       seen.cut += 1;
     }
     // And the mesh is as good as before.
-    let again = fuel(1 << 40).limit_values(1 << 30);
+    let again = fuel(ROOM).limit_values(ROOM as usize);
     assert_eq!(go(&again).1, without, "seed {seed}, again\n{text}");
     if flat && !literal {
       assert_eq!(
@@ -862,6 +864,8 @@ fn a_limit_that_is_not_reached_changes_nothing() {
       (invalid + long) * 3 < count,
       "{invalid} and {long} of {count}"
     );
+    // One the limits ended for no reason would be among these.
+    assert!(long * 30 < count, "{long} too long of {count}");
     assert!(sum(|s| s.failed) > 0 && sum(|s| s.cut) > count);
   }
 }
