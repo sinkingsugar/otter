@@ -412,6 +412,12 @@ fn an_operation_is_paid_for_by_its_size() {
       1.0 / 16.0,
     ),
     (
+      "a text looked up and compared",
+      text,
+      "t | Take(k) | Assert.Is(1)",
+      1.0 / 16.0,
+    ),
+    (
       "a text looked up with a default",
       text,
       "Get(t k default: 2)",
@@ -476,6 +482,9 @@ fn an_operation_is_paid_for_by_its_size() {
       matches!(outcome, Outcome::Completed(_)),
       "{op}: {outcome:?}"
     );
+    let in_full = fuel(1 << 40).limit_values(1 << 30).count_in_full();
+    run(&mut mesh, &wire, &in_full);
+    assert_eq!(budget.fuel_used(), in_full.fuel_used(), "{op} in full");
     budget.fuel_used()
   };
   for (name, setup, op, least) in cases {
@@ -495,6 +504,156 @@ fn an_operation_is_paid_for_by_its_size() {
         "{name}, flat {flat}: {extra} for each, not {least}"
       );
     }
+  }
+}
+
+/// What the loop counts by itself comes to what counting in full does, and
+/// ends the same way, also for what generated programs do not write: values
+/// that nest, assertions that fail, and texts of the host's over the limit.
+/// The host's texts are only its own again afterwards.
+#[test]
+fn the_loop_counts_as_in_full() {
+  let loops = |start: &str, body: &str| {
+    format!("{start} 0 | Var(i) Repeat({{ {body} Math.Inc(i) }} times: 9)")
+  };
+  let programs = [
+    loops(
+      "{c: \"1.50000000000000000000000000000000000000000000\" n: 1} | Var(r)",
+      "r.c | ToFloat | Push(all)",
+    ),
+    // A failure right after a text that was only lent.
+    "{c: text n: 1} | Var(r) r.c | Assert.Is(text) [1 2] | Take(12)".into(),
+    loops("{a: 1 n: [1 2]} | Var(r)", "{a: i n: r.n} | Update(r) r = held held.a | Count_(i)"),
+    loops("{a: 1 b: 2 n: [1 2]} | Var(r)", "{a: i b: i n: r.n} | Update(r)"),
+    loops("{a: 1 b: 2 n: [1 2]} | Var(r)", "{a: i b: i n: r.n} | Update(r) r | Push(all)"),
+    loops("[1 2] = n", "{a: i b: n} | Push(all)"),
+    loops("", "[i [i i]] | Push(all)"),
+    loops("[] | Var(s)", "[i] | Push(s) s | Push(all)"),
+    loops("{} | Var(t)", "i | ToString = k [i] | Update(t k) i | Update(t \"a key of some length\")"),
+    "{n: (none | ToAny)} | Var(r) Repeat({ r | ToAny = v v | Update(r \"n\") } times: 70)".into(),
+    "{n: (none | ToAny) a: 1} | Var(r) Repeat({ r | ToAny = v {n: v a: r.a} | Update(r) } times: 70)".into(),
+    "[(none | ToAny)] | Var(s) Repeat({ s | ToAny = v [] | Var(w) v | Push(w) w | Update(s) } times: 70)".into(),
+    loops("\"1.5000000000000000000000000000000000000\" = t", "t | ToFloat | Push(all)"),
+    loops("", "text | Is(\"no\") | Push(all) text | Count | Push(all)"),
+    loops("", "text | Assert.Is(text)"),
+    loops("", "text | Assert.IsNot(\"another text, not as long\")"),
+    "text | Assert.IsNot(text)".into(),
+    "text | Assert.Is(\"another text, not as long\")".into(),
+    "1.5 | Assert.Is(2.5)".into(),
+    loops("{c: text n: 1} | Var(r)", "r.c | Assert.Is(text) r.c | Count | Push(all) {c: text n: i} | Update(r) r.c | Is(text) | Push(all)"),
+    loops("{c: \"12\" n: 1} | Var(r)", "r.c | ToInt | Push(all) r.c | ToFloat | Push(all) i | ToString = q {c: q n: i} | Update(r)"),
+    loops("\"\" | Var(s)", "text | AppendTo(s) [s text i] | String.Format | Push(all)"),
+    loops("", "[text text] | String.Join | Push(all)"),
+  ];
+  for body in programs {
+    // The one name that is not a shard: a read of the field alone.
+    let body = body.replace(" | Count_(i)", " | Push(all)");
+    let program = load(&format!(
+      "@fn(Work input: Int output: Any params: {{}} uses: [m text] {{ [] | Var(all) {body} all | ToAny }})
+@fn(Main input: None output: Any params: {{}} uses: [m text] {{ 1 | Work }})"
+    ));
+    let given: Arc<str> =
+      Arc::from("a text of the host's, of sixty characters or more: here it is.");
+    for flat in [true, false] {
+      let (mut mesh, _) = compiled(
+        &load("@fn(Main input: None output: Any params: {} {none | ToAny})"),
+        64,
+      )
+      .unwrap();
+      mesh.declare_var("text", Var::from_string(given.clone()), false);
+      for f in &program.lowered.functions {
+        mesh.add_function(f.clone());
+      }
+      let wire = mesh
+        .compile("main", Type::none())
+        .unwrap_or_else(|e| panic!("{e}: {body}"));
+      mesh.set_flat_calls(flat);
+      // Under the size of the text, about that of a few, and with room.
+      for bytes in [40, 200, 700, 1 << 20] {
+        let whole = fuel(1 << 30).limit_values(bytes);
+        let first = format!("{:?}", run(&mut mesh, &wire, &whole));
+        let in_full = fuel(1 << 30).limit_values(bytes).count_in_full();
+        let second = format!("{:?}", run(&mut mesh, &wire, &in_full));
+        assert_eq!(first, second, "{bytes}, flat {flat}: {body}");
+        let spent = whole.fuel_used();
+        assert_eq!(spent, in_full.fuel_used(), "{bytes}, flat {flat}: {body}");
+        // With just enough, and with one unit less.
+        let enough = fuel(spent).limit_values(bytes);
+        assert_eq!(
+          first,
+          format!("{:?}", run(&mut mesh, &wire, &enough)),
+          "{body}"
+        );
+        let short = run(&mut mesh, &wire, &fuel(spent - 1).limit_values(bytes));
+        assert_eq!(
+          limit(&short),
+          Some("out-of-fuel"),
+          "{bytes}: {body}: {short:?}"
+        );
+      }
+      drop(mesh);
+      drop(wire);
+      assert_eq!(Arc::strong_count(&given), 1, "flat {flat}: {body}");
+    }
+  }
+}
+
+/// Fuel that does not pay for something large is found out before it is made:
+/// here with a text of the host's, of 8 MB, and a value limit above that.
+#[test]
+fn what_is_not_paid_for_is_not_made() {
+  for body in [
+    "[text text] | String.Join | Count",
+    "[text \"-\" text] | String.Format | Count",
+    "\"\" | Var(s) text | AppendTo(s) s | Count",
+    "\"\" | Var(s) text | PrependTo(s) s | Count",
+    "text | String.ToUpper | Count",
+    "text | StringToBytes | Count",
+    "text | Slice(from: 1) | Count",
+    "text | ToJson | Count",
+    "Maybe({text | Fail} {Count} error: true silent: true)",
+  ] {
+    let program = load(&format!(
+      "@fn(Main input: None output: Any params: {{}} uses: [text] {{ {body} | ToAny }})"
+    ));
+    let mut mesh = Mesh::new();
+    mesh.declare_var("text", Var::string(&"a".repeat(8 << 20)), false);
+    for f in &program.lowered.functions {
+      mesh.add_function(f.clone());
+    }
+    mesh.add_wire(WireDef {
+      name: "main".into(),
+      looped: false,
+      flow: vec![ShardDef::call("Main", vec![])],
+    });
+    let wire = mesh.compile("main", Type::none()).unwrap();
+    let budget = fuel(2_000_000).limit_values(1 << 30);
+    let (outcome, held) = peak(|| run(&mut mesh, &wire, &budget));
+    assert_eq!(limit(&outcome), Some("out-of-fuel"), "{body}: {outcome:?}");
+    assert!(held < 1 << 20, "{body}: {held} bytes");
+  }
+}
+
+/// An evaluation records the largest value it made, so that a mesh with a
+/// smaller limit does not take its result: nothing goes by it in the VM's loop.
+#[test]
+fn an_evaluation_records_the_values_of_its_loops() {
+  for body in [
+    "\"\" | Var(s) Repeat({ \"0123456789\" | AppendTo(s) } times: 300) s | Count",
+    "[] | Var(s) Repeat({ 1 | Push(s) } times: 90) s | Count",
+    "{} | Var(t) 0 | Var(i) Repeat({ i | ToString = k i | Update(t k) Math.Inc(i) } times: 60) t | Count",
+    "\"0123456789\" | Var(s) Repeat({ [s s] | String.Format | Update(s) } times: 8) s | Count",
+  ] {
+    let text = format!("@fn(Main input: None output: Any params: {{}} {{ #( {body} ) | ToAny }})");
+    let (mut mesh, _) = compiled(&load(&text), 64).unwrap();
+    let limits = mesh.eval_limits();
+    mesh.set_eval_limits(otter_core::compose_time::EvalLimits {
+      value_bytes: 2000,
+      ..limits
+    });
+    let err = mesh.compile("main", Type::none()).err().expect("too large");
+    let code = err.diagnostic().map(|d| d.code);
+    assert_eq!(code, Some("expansion-budget"), "{body}: {err}");
   }
 }
 

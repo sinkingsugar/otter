@@ -1833,10 +1833,10 @@ mod tests {
       Var::string("a"),
       Var::bytes(b"a"),
     ];
-    let mut seed = 7usize;
+    let mut seed = 7u64;
     let mut below = |n: usize| {
       seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-      (seed >> 33) % n
+      (seed >> 33) as usize % n
     };
     let mut values = scalars.to_vec();
     for i in 0..if cfg!(miri) { 40 } else { 600 } {

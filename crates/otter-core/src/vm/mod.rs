@@ -1548,7 +1548,8 @@ unsafe fn counted(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var, rest: i64) -> i64 
   // SAFETY: Places, Sole; what an instruction writes is written by the same
   // functions that do it without a meter.
   unsafe {
-    let to = base.byte_add(ins.a as usize);
+    // The slot most of them write; of the others `a` is any place.
+    let to = base.wrapping_byte_add(ins.a as usize);
     match ins.code {
       Code::Make => {
         let (operands, _) = operands(vm, ins);
@@ -1581,7 +1582,7 @@ unsafe fn counted(vm: &mut Vm<'_>, ins: &Ins, base: *mut Var, rest: i64) -> i64 
           let Some(size) = flat_size(value) else {
             return SLOW;
           };
-          if size > most || ins.x != 0 && !matches!(value, Var::String(_)) {
+          if ins.x != 0 && !matches!(value, Var::String(_)) {
             return SLOW;
           }
           bytes += size;
@@ -2499,6 +2500,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         {
           let key = || meter.key(&*vm.place(base, ins.c));
           next.rest = count!(metered(vm, meter, key)).1;
+          vm.rest = next.rest;
           if take_lent_into(vm, ins, base) {
             return next;
           }
@@ -2518,6 +2520,7 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         let mut next = next;
         if let Some(meter) = vm.meter {
           next.rest = count!(metered(vm, meter, || meter.key(key))).1;
+          vm.rest = next.rest;
         }
         let taken = tri!(data::take_value(value, key));
         assign(&mut *to(ins.a), taken);
@@ -2645,6 +2648,8 @@ unsafe fn slow(vm: &mut Vm<'_>, ins: &Ins, pc: *const Ins, base: *mut Var, rest:
         }
         let equal = ins.x & 1 != 0;
         if values::values_equal(value, wanted) != equal {
+          // What was paid for stays paid for.
+          vm.rest = next.rest;
           let err = crate::shards::checks::assertion_failed(equal, value, wanted);
           vm.error = Some(err);
           return FAILED;
