@@ -4,6 +4,13 @@
 import { readFile } from "node:fs/promises";
 import { WASI } from "node:wasi";
 import { argv, exit } from "node:process";
+import { setFlagsFromString } from "node:v8";
+
+// Node 22's WASI calls are entered by V8's short way, where nothing may
+// collect garbage, yet `fd_write` reports the memory it takes, which starts a
+// collection when enough is held: the process ends with a segmentation fault,
+// at its first line of output if the module is large. The usual way is safe.
+setFlagsFromString("--no-turbo-fast-api-calls");
 
 const [file, ...args] = argv.slice(2);
 if (!file) {
