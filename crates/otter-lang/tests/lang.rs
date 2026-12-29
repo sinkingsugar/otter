@@ -5426,16 +5426,27 @@ mod tools {
         }
       }
     }
-    // As it was found: 40,000 bytes that become 240,004.
+    // As it was found: 40,000 bytes that become 240,004; a device has room
+    // for a hundredth.
+    let bytes = if cfg!(target_os = "espidf") {
+      400
+    } else {
+      40_000
+    };
     let options = CallOptions {
       fuel: Some(1_000_000),
-      value_bytes: Some(42_000),
+      value_bytes: Some(bytes + bytes / 20),
       ..CallOptions::default()
     };
-    let large = tool(
-      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 40000 with: c) = t [t]",
-    );
-    assert!(large.call_with(&none, &options).is_err());
+    let large = tool(&format!(
+      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: {bytes} with: c) = t [t]"
+    ));
+    match large.call_with(&none, &options) {
+      Err(ToolError::Failed { message, .. }) => {
+        assert!(message.contains("the call's output"), "{message}");
+      }
+      other => panic!("{:.100}", format!("{other:?}")),
+    }
   }
 
   /// `Once(every:)` reads the clock; a plain `Once` does not.
