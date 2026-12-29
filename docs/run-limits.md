@@ -75,7 +75,7 @@ Measured on an i9-14900KF against 6d73e6a.
 - **L4: met.** 200,000 generated programs, half of them built without the compiler flags: with and without a value limit the same value, failure and mesh, each on the flat stack, on frames and as literal code. 200,000 more of the older test, which has no value limit.
 - **L5: met** for what §2 counts: `an_operation_is_paid_for_by_its_size` holds 24 operations to it.
 - **L6: met.** Tried at each of the first 200 units with nine ways to catch it. Before, a `Maybe` caught that the fuel was out. The next step ended the run all the same, but if there was none, the run completed.
-- **L7: to be seen in CI.** Kept small on devices: nothing is stored for each type, and a mesh has one table of functions where it had copies. With the compile-time budget of a device the frontend's and the core's tests give what they gave.
+- **L7: met.** The suites pass on all three chips in CI. Least free heap, before and now: 6,292 and 6,324 bytes on the ESP32, 102,028 and 102,092 on the S3, 38,172 and 38,188 on the C3. A device stores no size for its types, and a mesh has one table of functions where it had copies. The firmware with the suites grows by some 39 KB of flash (1.6 %): 2,418,816 to 2,458,336 bytes on the ESP32.
 
 What a value limit costs, over the 31 programs of `bench/external`, medians of nine rounds:
 
