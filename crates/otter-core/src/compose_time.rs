@@ -397,7 +397,10 @@ impl Meter {
   pub(crate) fn ended_by(&self, err: &Error) -> bool {
     match err {
       Error::Cancelled => self.interrupted().is_err(),
-      Error::Diagnostic(d) => matches!(d.code, "out-of-fuel" | "value-limit" | "uncounted-shard"),
+      Error::Diagnostic(d) => matches!(
+        d.code,
+        "out-of-fuel" | "value-limit" | "uncounted-shard" | "expansion-budget"
+      ),
       _ => false,
     }
   }
@@ -473,14 +476,43 @@ impl Meter {
     if !self.sizes {
       return Ok(0);
     }
-    let Some(bytes) = text_size(value, self.limits.value_bytes) else {
-      return Err(self.too_large(format!(
-        "a value to compare or print is larger than the value limit of {} bytes",
-        self.limits.value_bytes
-      )));
+    let cap = self.most_to_read(TRAVERSAL_BYTES);
+    let Some(bytes) = text_size(value, cap) else {
+      return Err(self.read_past(cap, TRAVERSAL_BYTES));
     };
     self.charge((bytes / TRAVERSAL_BYTES + 1) as u64)?;
     Ok(bytes)
+  }
+
+  /// How many bytes of a value may be looked at, at a unit for `each`: up to
+  /// the value limit, and no more than the fuel left pays for.
+  pub(crate) fn most_to_read(&self, each: usize) -> usize {
+    let left = self.limits.fuel.saturating_sub(self.fuel.get());
+    let paid = usize::try_from(left).unwrap_or(usize::MAX);
+    self.limits.value_bytes.min(paid.saturating_mul(each))
+  }
+
+  /// A value was more than `cap`, which `most_to_read` gave.
+  #[cold]
+  pub(crate) fn read_past(&self, cap: usize, each: usize) -> Error {
+    if cap < self.limits.value_bytes {
+      let units = (cap / each) as u64;
+      if let Err(err) = self.charge(units.saturating_add(1)) {
+        return err;
+      }
+    }
+    self.too_large(format!(
+      "a value to compare or print is larger than the value limit of {} bytes",
+      self.limits.value_bytes
+    ))
+  }
+
+  /// A value nests too many levels (`nest`).
+  #[cold]
+  pub(crate) fn too_deep(&self) -> Error {
+    self.too_large(format!(
+      "a value would nest deeper than {VALUE_DEPTH} levels"
+    ))
   }
 
   /// `value` is about to become an element of a new or grown sequence or
@@ -502,9 +534,7 @@ impl Meter {
       }
       if level >= VALUE_DEPTH {
         self.charge(nodes)?;
-        return Err(self.too_large(format!(
-          "a value would nest deeper than {VALUE_DEPTH} levels"
-        )));
+        return Err(self.too_deep());
       }
       walk.enter(v);
     }
@@ -680,6 +710,39 @@ pub(crate) fn flat_size(value: &Var) -> Option<usize> {
     Var::Object(o) => o.object_type().name.len() + 21,
     Var::Seq(_) | Var::Table(_) => return None,
   })
+}
+
+/// How long [`Var::text`] is, exactly; `None` when it is more than `cap`. A
+/// value is walked for it as far as one of `cap` bytes may have parts: each
+/// takes at most 32 bytes in `text_size`'s reckoning for one that it is.
+pub fn text_length(value: &Var, cap: usize) -> Option<usize> {
+  text_size(value, cap.saturating_mul(32))?;
+  let mut length = 0usize;
+  let mut one = String::new();
+  let mut walk = Walk::new(value);
+  while let Some((v, _)) = walk.next() {
+    // Brackets, and what is between two elements.
+    let around = |parts: usize| 2 + parts.saturating_sub(1);
+    length += match v {
+      Var::String(text) => text.len(),
+      Var::Bytes(bytes) => "@bytes()".len() + 2 * bytes.len(),
+      Var::Seq(items) => around(items.len()),
+      Var::Table(table) => {
+        let keys = table.keys().map(|key| key.len() + ": ".len());
+        around(table.len()) + keys.sum::<usize>()
+      }
+      other => {
+        one.clear();
+        crate::var::write_text(other, &mut one);
+        one.len()
+      }
+    };
+    if length > cap {
+      return None;
+    }
+    walk.enter(v);
+  }
+  Some(length)
 }
 
 /// A depth-first walk over a value that keeps one iterator per level open,
@@ -1009,6 +1072,83 @@ mod tests {
       panic!("past the limit");
     };
     assert_eq!(d.code, "expansion-budget");
+  }
+
+  /// The limits of an evaluation end it as those of a run do: by the codes both
+  /// have. (Nothing in one can catch an error today: `Maybe` is not on `SAFE`,
+  /// and a host's composite never is.)
+  #[test]
+  fn an_evaluation_is_ended_by_its_limits() {
+    let evaluation = Meter::new(EvalLimits {
+      fuel: 1000,
+      value_bytes: 100,
+      ..EvalLimits::default()
+    });
+    let mut deep = Var::None;
+    for _ in 0..VALUE_DEPTH {
+      deep = Var::seq(vec![deep]);
+    }
+    for ended in [
+      evaluation.allocate(101),
+      evaluation.nest(&deep),
+      evaluation.charge(1001),
+    ] {
+      assert!(evaluation.ended_by(&ended.expect_err("over the limit")));
+    }
+    assert!(!evaluation.ended_by(&Error::Activation("no".into())));
+    assert!(!eligible(&crate::shards::MAYBE));
+  }
+
+  /// What is measured is what is written, to the byte, and nothing is cut off
+  /// one byte early or late.
+  #[test]
+  fn lengths_are_those_of_what_is_written() {
+    let scalars = [
+      Var::None,
+      Var::Bool(true),
+      Var::Bool(false),
+      Var::Int(i64::MIN),
+      Var::Int(7),
+      Var::Float(0.1),
+      Var::Float(-2.0),
+      Var::Float(1e300),
+      Var::Float(5e-324),
+      Var::float2(0.1, 2.0),
+      Var::float3(1.0, 2.5, 1.0e-45),
+      Var::float4(f32::MIN, 0.0, -0.0, 3.0),
+      Var::string(""),
+      Var::string("a\"b\\c\n\r\t\u{0}\u{1f}\u{7f}é日\u{10ffff}"),
+    ];
+    let mut values = scalars.to_vec();
+    values.push(Var::seq(vec![]));
+    values.push(Var::seq(scalars.to_vec()));
+    values.push(Var::table(Vec::<(&str, Var)>::new()));
+    values.push(Var::table([
+      ("k \n\u{1}é", Var::seq(scalars.to_vec())),
+      ("", Var::Int(1)),
+    ]));
+    values.push(Var::seq(vec![Var::seq(vec![values[17].clone()]); 3]));
+    let without_json = [Var::Float(f64::NAN), Var::bytes(b"\x00\xff")];
+    for value in values.iter().chain(&without_json) {
+      let text = value.text();
+      assert_eq!(text_length(value, text.len()), Some(text.len()), "{text}");
+      if !text.is_empty() {
+        assert_eq!(text_length(value, text.len() - 1), None, "{text}");
+      }
+      for indent in [0, 1, 3] {
+        let written = match indent {
+          0 => crate::json::write(value),
+          indent => crate::json::write_pretty(value, indent),
+        };
+        let Ok(written) = written else {
+          assert!(crate::json::length(value, indent, usize::MAX).is_err());
+          continue;
+        };
+        let length = |cap| crate::json::length(value, indent, cap);
+        assert_eq!(length(written.len()), Ok(Some(written.len())), "{written}");
+        assert_eq!(length(written.len() - 1), Ok(None), "{written}");
+      }
+    }
   }
 
   #[test]

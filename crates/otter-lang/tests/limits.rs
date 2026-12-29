@@ -111,11 +111,24 @@ fn fuel(units: u64) -> RunBudget {
   budget.start()
 }
 
-/// Runs the wire to its end, whatever that is.
-fn run(mesh: &mut Mesh, wire: &Arc<CompiledWire>, budget: &RunBudget) -> Outcome {
+/// Runs the wire to its end, whatever that is; `None` if it waits too long.
+fn run_a_while(mesh: &mut Mesh, wire: &Arc<CompiledWire>, budget: &RunBudget) -> Option<Outcome> {
   let id = mesh.spawn(wire, Var::None).expect("spawns");
-  mesh.tick_budgeted(budget);
-  mesh.take_outcome(id).expect("finished")
+  for _ in 0..3 {
+    if mesh.tick_budgeted(budget) == 0 {
+      break;
+    }
+  }
+  if mesh.outcome(id).is_none() {
+    mesh.cancel_all();
+    mesh.take_finished();
+    return None;
+  }
+  mesh.take_outcome(id)
+}
+
+fn run(mesh: &mut Mesh, wire: &Arc<CompiledWire>, budget: &RunBudget) -> Outcome {
+  run_a_while(mesh, wire, budget).expect("finished")
 }
 
 /// The code of the limit an outcome names, if one ended the run.
@@ -578,12 +591,11 @@ fn the_loop_counts_as_in_full() {
         let spent = whole.fuel_used();
         assert_eq!(spent, in_full.fuel_used(), "{bytes}, flat {flat}: {body}");
         // With just enough, and with one unit less.
-        let enough = fuel(spent).limit_values(bytes);
-        assert_eq!(
-          first,
-          format!("{:?}", run(&mut mesh, &wire, &enough)),
-          "{body}"
-        );
+        let enough = run(&mut mesh, &wire, &fuel(spent).limit_values(bytes));
+        // A value over the limit is measured first, which takes some too.
+        if limit(&enough) != Some("out-of-fuel") || !first.contains("value-limit") {
+          assert_eq!(first, format!("{enough:?}"), "{body}");
+        }
         let short = run(&mut mesh, &wire, &fuel(spent - 1).limit_values(bytes));
         assert_eq!(
           limit(&short),
@@ -972,6 +984,445 @@ fn a_run_of_many_ticks_and_instances_has_one_budget() {
     let outcome = mesh.take_outcome(id).expect("ended");
     assert_eq!(limit(&outcome), Some("out-of-fuel"));
   }
+}
+
+/// The storage of a value made of one piece: its bytes, and where it is.
+fn storage(value: &Var) -> Option<(usize, usize)> {
+  match value {
+    Var::String(s) => Some((s.len(), s.as_ptr().addr())),
+    Var::Bytes(b) => Some((b.len(), b.as_ptr().addr())),
+    Var::Seq(items) => Some((std::mem::size_of_val(&items[..]), items.as_ptr().addr())),
+    _ => None,
+  }
+}
+
+type Pieces = std::collections::HashSet<(usize, usize)>;
+
+/// The storage of a value and of all in it.
+fn pieces(value: &Var, all: &mut Pieces) {
+  all.extend(storage(value));
+  match value {
+    Var::Seq(items) => items.iter().for_each(|item| pieces(item, all)),
+    Var::Table(table) => table.values().for_each(|item| pieces(item, all)),
+    _ => {}
+  }
+}
+
+/// What a parameter may be given, by its declaration alone.
+fn arguments(decl: &otter_core::describe::ParamDecl) -> Vec<otter_core::ParamValue> {
+  use otter_core::ParamValue;
+  use otter_core::describe::Forms;
+  let mut all = Vec::new();
+  if decl.forms.contains(Forms::LITERAL) {
+    all.extend(
+      [
+        Var::Int(0),
+        Var::Int(2),
+        Var::Int(3000),
+        Var::Float(1.5),
+        Var::Bool(true),
+        Var::string("a"),
+        Var::string(","),
+        Var::string("a text of some length, put in for each"),
+        Var::seq(vec![Var::Int(1), Var::Int(2)]),
+        Var::seq(vec![Var::string("a")]),
+        Var::None,
+      ]
+      .map(ParamValue::Value),
+    );
+  }
+  if decl.forms.contains(Forms::VARIABLE) {
+    all.extend(
+      ["list", "texts", "text", "bytes", "table", "count", "new"]
+        .map(|v| ParamValue::Var(v.into())),
+    );
+  }
+  if decl.forms.contains(Forms::FLOW) {
+    all.push(ParamValue::Flow(vec![ShardDef::new(
+      &shards::checks::PASS,
+      vec![],
+    )]));
+    all.push(ParamValue::Flow(vec![ShardDef::new(
+      &shards::CONST,
+      vec![ParamValue::Value(Var::Bool(true))],
+    )]));
+  }
+  if decl.forms.contains(Forms::CASES) {
+    let one = |v| ShardDef::new(&shards::CONST, vec![ParamValue::Value(v)]);
+    all.push(ParamValue::Cases(vec![(Var::None, vec![one(Var::Int(1))])]));
+  }
+  all
+}
+
+/// Every shard of the core's catalog that a value limit lets run, given small
+/// and large values of each kind and what its parameters declare: with room it
+/// does what it does without a limit, holds no more than it pays for, and a
+/// limit one byte under what it makes stops it.
+#[test]
+#[cfg_attr(miri, ignore = "thousands of programs")]
+fn every_counted_shard_counts() {
+  use otter_core::describe::{Params, Requirement};
+  use otter_core::{Arg, ParamValue};
+  let n = if cfg!(debug_assertions) { 100 } else { 4000 };
+  let texts = Var::seq((0..n).map(|i| Var::string(&i.to_string())).collect());
+  let inputs = [
+    Var::None,
+    Var::Bool(true),
+    Var::Int(7),
+    Var::Int(1_000_000_000_000),
+    Var::Int(-1_000_000_000_000),
+    Var::Float(1.5),
+    Var::float2(1.0, 2.0),
+    Var::float3(1.0, 2.0, 3.0),
+    Var::float4(1.0, 2.0, 3.0, 4.0),
+    Var::seq(vec![Var::Bool(true); 3]),
+    Var::seq(vec![Var::float2(1.0, 2.0); 3]),
+    Var::seq(vec![Var::float3(1.0, 2.0, 3.0); 3]),
+    Var::seq(vec![Var::float4(1.0, 2.0, 3.0, 4.0); 3]),
+    Var::string("12"),
+    Var::string(" 1.5 "),
+    Var::string("2026-12-29"),
+    Var::string(&"ab,".repeat(n)),
+    Var::string(&"00ff".repeat(n)),
+    Var::string(&" \"\n".repeat(n)),
+    Var::string(&"ΐ".repeat(n)),
+    Var::string(&format!("[{}1]", "[\"a\\n\"],".repeat(n))),
+    Var::string(&"%20".repeat(n)),
+    Var::bytes(b"\x01"),
+    Var::bytes(&vec![1; 4 * n]),
+    Var::bytes(&vec![0xff; 4 * n]),
+    Var::seq((0..n as i64).map(|i| Var::Int(i % 200)).collect()),
+    Var::seq(vec![Var::Float(1.5), Var::Float(2.5)]),
+    texts.clone(),
+    Var::seq(vec![Var::bytes(&[7; 100]); n / 10]),
+    Var::seq(vec![Var::table([("a", Var::Int(1))]); n / 10]),
+    Var::table((0..n / 10).map(|i| (format!("k{i}"), Var::Int(1)))),
+  ];
+  let mut given_to_all = Pieces::new();
+  inputs.iter().for_each(|v| pieces(v, &mut given_to_all));
+  // Of a shard: whether it gave a value nowhere, or composed nowhere.
+  let of = |ty: &'static otter_core::ShardType| {
+    let Params::Declared(decls) = ty.desc.params else {
+      return (false, false);
+    };
+    // Each required parameter with each value, then each other one by itself.
+    let mut calls = vec![Vec::new()];
+    for decl in decls {
+      let given = |call: &Vec<Arg>, value: ParamValue| {
+        let mut call = call.clone();
+        call.push(match decl.requirement {
+          Requirement::Variadic => Arg::pos(value),
+          _ => Arg::named(decl.name, value),
+        });
+        call
+      };
+      let with = calls
+        .iter()
+        .flat_map(|call| arguments(decl).into_iter().map(|v| given(call, v)))
+        .collect::<Vec<_>>();
+      match decl.requirement {
+        Requirement::Required => calls = with,
+        _ => calls.extend(with),
+      }
+      calls.truncate(if cfg!(debug_assertions) { 120 } else { 400 });
+    }
+    let (mut ran, mut counted, mut composed) = (0, false, false);
+    for call in calls {
+      for input in &inputs {
+        let mut mesh = Mesh::new();
+        let set = |mesh: &mut Mesh| {
+          mesh.set_var("list", Var::seq(vec![Var::Int(1); n]));
+          mesh.set_var("texts", texts.clone());
+          mesh.set_var("count", Var::Int(1));
+          mesh.set_var("text", Var::string(&"a".repeat(100)));
+          mesh.set_var("bytes", Var::bytes(&[1; 100]));
+          mesh.set_var("table", Var::table([("a", Var::Int(1))]));
+        };
+        mesh.declare_var("list", Var::seq(vec![Var::Int(1)]), true);
+        mesh.declare_var("texts", Var::seq(vec![Var::string("a")]), true);
+        mesh.declare_var("text", Var::string("a"), true);
+        mesh.declare_var("bytes", Var::bytes(b"a"), true);
+        mesh.declare_var("table", Var::table([("a", Var::Int(1))]), true);
+        mesh.declare_var("count", Var::Int(1), true);
+        mesh.declare_var("input", input.clone(), false);
+        mesh.add_wire(WireDef {
+          name: "main".into(),
+          looped: false,
+          flow: vec![
+            ShardDef::new(&shards::GET, vec![ParamValue::Var("input".into())]),
+            ShardDef::with_args(ty, call.clone()),
+          ],
+        });
+        let Ok(wire) = mesh.compile("main", Type::none()) else {
+          continue;
+        };
+        composed = true;
+        if wire.flow.analysis.uncounted_shard().is_some() {
+          break;
+        }
+        counted = true;
+        let what = || {
+          format!(
+            "{} {:.200} of {:.60}",
+            ty.name(),
+            format!("{call:?}"),
+            format!("{input:?}")
+          )
+        };
+        let names = ["list", "texts", "text", "bytes"];
+        set(&mut mesh);
+        let mut were = given_to_all.clone();
+        for name in names {
+          pieces(&mesh.get_var(name).expect("declared"), &mut were);
+        }
+        let free = run_a_while(&mut mesh, &wire, &fuel(200_000));
+        let Some(Outcome::Completed(output)) = free else {
+          continue;
+        };
+        ran += 1;
+        // What it made: its output, unless that is something it was given, and
+        // what a variable became.
+        let mut given = were;
+        for arg in &call {
+          if let ParamValue::Value(v) = &arg.value {
+            pieces(v, &mut given);
+          }
+        }
+        let mut made = storage(&output).filter(|s| !given.contains(s)).map(|s| s.0);
+        // A sequence of the host's that grows in place takes room for as many
+        // again, and has the old storage beside it while it moves.
+        let mut room_to_grow = 0;
+        for (name, before) in names.into_iter().zip([
+          n * std::mem::size_of::<Var>(),
+          n * std::mem::size_of::<Var>(),
+          100,
+          100,
+        ]) {
+          let now = storage(&mesh.get_var(name).expect("declared"))
+            .filter(|s| !given.contains(s))
+            .map(|s| s.0);
+          if now.is_some() {
+            room_to_grow = 2 * before;
+          }
+          made = made.max(now.filter(|now| *now > before));
+        }
+        set(&mut mesh);
+        let room = fuel(1 << 40).limit_values(1 << 30);
+        let (limited, held) = peak(|| run(&mut mesh, &wire, &room));
+        let Outcome::Completed(limited) = limited else {
+          panic!("{}: {limited:?}", what());
+        };
+        if !ty.desc.effects.time {
+          assert_eq!(limited, output, "{}", what());
+        }
+        let spent = room.fuel_used() as usize;
+        assert!(
+          held <= PER_UNIT * spent + room_to_grow + 3000,
+          "{}: held {held} for {spent}",
+          what()
+        );
+        if let Some(made) = made.filter(|made| *made > 0) {
+          set(&mut mesh);
+          let tight = fuel(1 << 40).limit_values(made - 1);
+          let outcome = run(&mut mesh, &wire, &tight);
+          assert_eq!(
+            limit(&outcome),
+            Some("value-limit"),
+            "{}: made {made}",
+            what()
+          );
+        }
+      }
+    }
+    (counted && ran == 0, !composed)
+  };
+  let next = std::sync::atomic::AtomicUsize::new(0);
+  let work = || {
+    let mut found = Vec::new();
+    while let Some(ty) =
+      shards::CATALOG.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    {
+      found.push((ty.name(), of(ty)));
+    }
+    found
+  };
+  let mut found: Vec<(&str, (bool, bool))> = if cfg!(target_family = "wasm") {
+    work()
+  } else {
+    std::thread::scope(|scope| {
+      let running: Vec<_> = (0..8).map(|_| scope.spawn(work)).collect();
+      running
+        .into_iter()
+        .flat_map(|t| t.join().expect("counts"))
+        .collect()
+    })
+  };
+  found.sort();
+  let names = |pick: fn(&(bool, bool)) -> bool| {
+    let named = found.iter().filter(|(_, of)| pick(of));
+    named.map(|(name, _)| *name).collect::<Vec<_>>()
+  };
+  // These give no value here: two never do, one loops on what is always true.
+  assert_eq!(names(|of| of.0), ["Fail", "Stop", "While"]);
+  // These want more than values: pairs, a function's block, an instance.
+  let known = [
+    "Cond",
+    "IsRunning",
+    "Peek",
+    "Run",
+    "Spawn",
+    "Table.Make",
+    "Wait",
+  ];
+  assert_eq!(names(|of| of.1), known);
+}
+
+/// A frame is paid for before it is built, however wide: nothing of it is made
+/// when the fuel does not do.
+#[test]
+fn a_frame_is_paid_for_before_it_is_built() {
+  let slots: String = (0..3000).map(|i| format!("n | Var(v{i}) ")).collect();
+  // `Pause` keeps both off the flat stack.
+  let call = format!(
+    "@fn(Wide input: Int output: Int params: {{}} {{ = n  Pause {slots} n }})
+@fn(Main input: None output: Any params: {{}} {{ 1 | Wide | ToAny }})"
+  );
+  let nodes = "Maybe({Pause 2} silent: true) ".repeat(1500);
+  let block = format!(
+    "@fn(Calls input: Int output: Int params: {{act: Flow(input: Int output: Int)}} {{ Pause Run(act) }})
+@fn(Main input: None output: Any params: {{}} {{ 1 | Calls(act: {{ {nodes} }}) | ToAny }})"
+  );
+  // The slots of the one, and the frame each `Maybe` of the other has.
+  for (what, text, least) in [("a call", call, 3000 * 32), ("a block", block, 1500 * 250)] {
+    let (mut mesh, wire) = compiled(&load(&text), 64).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let go = |mesh: &mut Mesh, budget: &RunBudget| {
+      let id = mesh.spawn(&wire, Var::None).unwrap();
+      while mesh.outcome(id).is_none() {
+        mesh.tick_budgeted(budget);
+      }
+      mesh.take_outcome(id).unwrap()
+    };
+    // Once with room: what the wire itself keeps is there then.
+    let roomy = fuel(1 << 40).limit_values(1 << 20);
+    let (outcome, whole) = peak(|| go(&mut mesh, &roomy));
+    assert!(
+      matches!(outcome, Outcome::Completed(_)),
+      "{what}: {outcome:?}"
+    );
+    let spent = roomy.fuel_used();
+    assert!(spent > least, "{what}: {spent}, not {least}");
+    let little = fuel(1000).limit_values(1 << 20);
+    let (outcome, held) = peak(|| go(&mut mesh, &little));
+    assert_eq!(limit(&outcome), Some("out-of-fuel"), "{what}: {outcome:?}");
+    // What working out the sum takes: a pointer for each of its flows.
+    assert!(held < 32 << 10, "{what}: held {held} of {whole}");
+  }
+}
+
+/// Reading JSON under a limit: a value nests no deeper than one that is made,
+/// and what a text says is paid for before it is unescaped.
+#[test]
+fn json_is_paid_for_as_it_is_read() {
+  let read = |text: &str, units: u64, bytes: usize| {
+    let program =
+      load("@fn(Main input: None output: Any params: {} uses: [text] { text | FromJson })");
+    let mut mesh = Mesh::new();
+    mesh.declare_var("text", Var::string(text), false);
+    for f in &program.lowered.functions {
+      mesh.add_function(f.clone());
+    }
+    mesh.add_wire(WireDef {
+      name: "main".into(),
+      looped: false,
+      flow: vec![ShardDef::call("Main", vec![])],
+    });
+    let wire = mesh.compile("main", Type::none()).unwrap();
+    peak(|| run(&mut mesh, &wire, &fuel(units).limit_values(bytes)))
+  };
+  for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+    let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+    // The number is a level too.
+    let (outcome, _) = read(&nested(63), 1 << 40, 1 << 20);
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    for n in [64, 100, 200] {
+      let (outcome, _) = read(&nested(n), 1 << 40, 1 << 20);
+      assert_eq!(limit(&outcome), Some("value-limit"), "{n}: {outcome:?}");
+    }
+  }
+  let long = "a".repeat(8 << 20);
+  for text in [
+    format!("\"{long}\""),
+    format!("{{\"{long}\": 1}}"),
+    format!("[1, \"\\n{long}\"]"),
+    format!("\"{}\"", "\\u0041".repeat(1 << 20)),
+  ] {
+    let units = text.len() as u64 / 16 + 100_000;
+    let (outcome, held) = read(&text, units, 1 << 30);
+    assert_eq!(limit(&outcome), Some("out-of-fuel"));
+    assert!(held < PER_UNIT * units as usize, "{held} for {units}");
+    let (outcome, held) = read(&text, 1 << 40, 100_000);
+    assert_eq!(limit(&outcome), Some("value-limit"));
+    assert!(held < 600_000, "{held}");
+  }
+}
+
+/// Measuring a value goes as far as the fuel at hand pays for. One that a
+/// program makes was looked at, and paid for, when it was made; not one that
+/// the host gives: here 26 pairs, each of the one before, 67 million values.
+#[test]
+#[cfg_attr(miri, ignore = "it is about time")]
+fn a_value_is_measured_as_far_as_the_fuel_goes() {
+  let with = |value: &Var, op: &str, budget: &RunBudget| {
+    let program = load(&format!(
+      "@fn(Main input: None output: Any params: {{}} uses: [given] {{ {op}  none | ToAny }})"
+    ));
+    let mut mesh = Mesh::new();
+    mesh.declare_var("given", value.clone(), false);
+    for f in &program.lowered.functions {
+      mesh.add_function(f.clone());
+    }
+    mesh.add_wire(WireDef {
+      name: "main".into(),
+      looped: false,
+      flow: vec![ShardDef::call("Main", vec![])],
+    });
+    let wire = mesh.compile("main", Type::none()).unwrap();
+    let started = std::time::Instant::now();
+    let outcome = run(&mut mesh, &wire, budget);
+    (outcome, started.elapsed())
+  };
+  let mut shared = Var::Int(1);
+  for _ in 0..26 {
+    shared = Var::seq(vec![shared.clone(), shared]);
+  }
+  for op in [
+    "given | ToJson",
+    "given | ToJson(indent: 4)",
+    "given | ToString",
+    "given | Is(given)",
+    "given | Assert.Is(given)",
+    "[given] | String.Format",
+    "given | ToAny | Match([1 {1}] default: {2})",
+    "[given] = in given | IsAny(in)",
+    "[given] | IndexOf(given)",
+    "given | Sort",
+  ] {
+    let budget = fuel(5000).limit_values(usize::MAX);
+    let (outcome, took) = with(&shared, op, &budget);
+    assert_eq!(limit(&outcome), Some("out-of-fuel"), "{op}: {outcome:?}");
+    assert!(
+      took < std::time::Duration::from_millis(50),
+      "{op}: {took:?}"
+    );
+  }
+  // What was looked at before it fails is paid for: it may be caught.
+  let mut items = vec![Var::Int(1); 100_000];
+  items.push(Var::bytes(b"a"));
+  let items = Var::seq(items);
+  let budget = fuel(1 << 40).limit_values(1 << 30);
+  let (outcome, _) = with(&items, "Maybe({given | ToJson} silent: true)", &budget);
+  assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+  assert!(budget.fuel_used() > 100_000, "{}", budget.fuel_used());
 }
 
 fn seeds() -> std::ops::Range<u64> {

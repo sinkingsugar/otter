@@ -954,6 +954,10 @@ pub trait LebDirection: 'static {
   const DESC: ShardDesc;
   const INPUT: &'static [TypeName];
   fn output() -> Type;
+  /// How many bytes `apply` makes.
+  fn makes(_signed: bool, _input: &Var) -> usize {
+    0
+  }
   fn apply(signed: bool, input: &Var) -> Result<Var>;
 }
 
@@ -972,6 +976,17 @@ impl LebDirection for ToLeb {
   const INPUT: &'static [TypeName] = &[TypeName::Int];
   fn output() -> Type {
     Type::bytes()
+  }
+  fn makes(signed: bool, input: &Var) -> usize {
+    let Var::Int(i) = *input else {
+      return 0;
+    };
+    // The bits that say something, and one for the sign.
+    let bits = match signed {
+      true => 65 - (i ^ (i >> 63)).leading_zeros(),
+      false => (64 - i.leading_zeros()).max(1),
+    };
+    bits.div_ceil(7) as usize
   }
   fn apply(signed: bool, input: &Var) -> Result<Var> {
     let Var::Int(i) = *input else {
@@ -1074,7 +1089,10 @@ impl<D: LebDirection> LeafShard for Leb128<D> {
       output: D::output(),
     })
   }
-  fn activate(signed: &bool, _: &mut (), _: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+  fn activate(signed: &bool, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
+    if let Some(meter) = ctx.meter() {
+      meter.allocate(D::makes(*signed, input))?;
+    }
     D::apply(*signed, input).map(Flow::Next)
   }
 }
@@ -1121,15 +1139,10 @@ impl LeafShard for ToJson {
     })
   }
   fn activate(indent: &usize, _: &mut (), ctx: &mut impl LeafCtx, input: &Var) -> Result<Flow> {
-    if let Some(meter) = ctx.meter().filter(|m| m.sizes()) {
-      // Past the limit, the smallest size that is refused too.
-      let cap = meter.limits().value_bytes;
-      meter.allocate(crate::json::size(input, *indent, cap).unwrap_or(cap.saturating_add(1)))?;
-    }
-    let text = if *indent == 0 {
-      crate::json::write(input)
-    } else {
-      crate::json::write_pretty(input, *indent)
+    let text = match ctx.meter().filter(|m| m.sizes()) {
+      Some(meter) => crate::json::write_metered(input, *indent, meter)?,
+      None if *indent == 0 => crate::json::write(input),
+      None => crate::json::write_pretty(input, *indent),
     };
     text
       .map(|t| Flow::Next(Var::from_string(Arc::from(t))))
@@ -1811,6 +1824,18 @@ mod tests {
     assert_eq!(to(true, 63).as_bytes(), Some(&[0x3f][..]));
     assert_eq!(to(true, 64).as_bytes(), Some(&[0xc0, 0x00][..]));
     assert!(ToLeb::apply(false, &Var::Int(-1)).is_err());
+    for shift in 0..64 {
+      for i in [1i64 << shift, (1i64 << shift).wrapping_sub(1), -1 << shift] {
+        for signed in [true, false] {
+          let Ok(bytes) = ToLeb::apply(signed, &Var::Int(i)) else {
+            assert!(!signed && i < 0);
+            continue;
+          };
+          let made = ToLeb::makes(signed, &Var::Int(i));
+          assert_eq!(bytes.as_bytes().map(<[u8]>::len), Some(made), "{i}");
+        }
+      }
+    }
     for i in [0, 1, 127, 128, 300, i64::MAX] {
       assert_eq!(from(false, &to(false, i)), Var::Int(i));
     }

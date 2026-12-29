@@ -1362,6 +1362,8 @@ impl PureOp for ToHexOp {
   }
   fn meter(input: &Var, meter: &Meter) -> Result<()> {
     match input {
+      // `0x` and its digits.
+      Var::Int(i) => meter.allocate(2 + (64 - i.leading_zeros()).max(1).div_ceil(4) as usize),
       Var::String(s) => meter.allocate(2 * s.len()),
       Var::Bytes(b) => meter.allocate(2 * b.len()),
       _ => Ok(()),

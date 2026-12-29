@@ -412,14 +412,16 @@ impl Tool {
     let services = call_services(&options.services, &input.working_dir)?;
     let (result, log) = otter_core::log::capture(|| self.run(value, options, &services));
     match result {
-      Ok(Var::String(ref s)) => Ok(ToolOutput {
-        text: s.to_string(),
-        log,
-      }),
-      Ok(other) => Ok(ToolOutput {
-        text: otter_core::json::write(&other).unwrap_or_else(|_| other.text()),
-        log,
-      }),
+      Ok(value) => match returned(&value, options.value_bytes) {
+        Some(text) => Ok(ToolOutput { text, log }),
+        None => Err(ToolError::Failed {
+          message: format!(
+            "the call's output is larger than the value limit of {} bytes",
+            options.value_bytes.unwrap_or(usize::MAX)
+          ),
+          log,
+        }),
+      },
       Err(RunError::Failed(message)) => Err(ToolError::Failed { message, log }),
       Err(RunError::Stopped) => Err(ToolError::Stopped { log }),
       Err(RunError::Cancelled) => Err(ToolError::Cancelled { log }),
@@ -481,16 +483,7 @@ impl Tool {
       mesh.wait(deadline, options.cancel.as_ref());
     }
     match mesh.take_outcome(id) {
-      // It is written out as text: a small value that shares its parts can
-      // print as gigabytes.
-      Some(Outcome::Completed(value)) => match options.value_bytes {
-        Some(cap) if otter_core::compose_time::text_size(&value, cap).is_none() => {
-          Err(RunError::Failed(format!(
-            "the call's output is larger than the value limit of {cap} bytes"
-          )))
-        }
-        _ => Ok(value),
-      },
+      Some(Outcome::Completed(value)) => Ok(value),
       Some(Outcome::Failed(otter_core::Error::Cancelled)) => Err(interrupted()),
       Some(Outcome::Failed(otter_core::Error::Diagnostic(d))) if d.code == "out-of-fuel" => {
         Err(RunError::Failed(format!(
@@ -508,6 +501,24 @@ impl Tool {
       Some(Outcome::Cancelled) | None => Err(RunError::Cancelled),
     }
   }
+}
+
+/// The text a call returns: a String as it is, another value as JSON, or as
+/// text when it has no JSON form. `None` when that is longer than `most`, which
+/// is found out before any of it is made. (JSON that gets too long before
+/// something without a form comes up is too long.)
+fn returned(value: &Var, most: Option<usize>) -> Option<String> {
+  let within = |length: usize| most.is_none_or(|most| length <= most);
+  if let Var::String(text) = value {
+    return within(text.len()).then(|| text.to_string());
+  }
+  if let Some(most) = most {
+    match otter_core::json::length(value, 0, most) {
+      Ok(length) => length?,
+      Err(_) => otter_core::compose_time::text_length(value, most)?,
+    };
+  }
+  Some(otter_core::json::write(value).unwrap_or_else(|_| value.text()))
 }
 
 /// A call's services: the host's, and unless they hold an [`FsAccess`],
@@ -595,6 +606,12 @@ fn read_definition(value: &Var) -> Result<(ToolDefinition, String), ToolError> {
     Some(p) if p.as_table().is_some() => p.clone(),
     Some(_) => return Err(bad("`definition.parameters` must be a table (JSON Schema)")),
   };
+  let most = otter_core::compose_time::EvalLimits::default().value_bytes;
+  if let Ok(None) = otter_core::json::length(&parameters, 0, most) {
+    return Err(ToolError::Definition(format!(
+      "`definition.parameters` is larger than {most} bytes as JSON"
+    )));
+  }
   let parameters = otter_core::json::write(&parameters)
     .map_err(|e| ToolError::Definition(format!("`definition.parameters`: {e}")))?;
   Ok((

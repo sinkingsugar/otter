@@ -5375,6 +5375,69 @@ mod tools {
     assert_eq!(out.text, "Hello, Ann! (in )");
   }
 
+  /// The limit is on the text a call returns, as it is written: an escape
+  /// counts as what it becomes, and so do keys, brackets and the text that
+  /// stands in for what has no JSON form.
+  #[test]
+  fn what_a_call_returns_is_within_its_value_limit() {
+    let tool = |body: &str| {
+      load(&format!(
+        "@fn(T input: {{input: {{}} env: {{}} working-dir: String}} output: Any params: {{}} {{ {body} | ToAny }})\n{{definition: {{name: \"t\"}} use: \"T\"}}"
+      ))
+      .unwrap()
+    };
+    let none = ToolInput::from_json("{}").unwrap();
+    for body in [
+      "\"a text as it is \\n\"",
+      "[\"\\n\\n\\n\\n\\n\\n\\n\\n\\\"\\\\\"]",
+      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 90 with: c) = t [t]",
+      "\"01\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 90 with: c) = k {} | Var(t) 1 | Update(t k) 2.5 | Update(t \"b\") t",
+      "[1.0 2.5 0.1] | ToFloat3 = v [1 -2 2.0 1.0e300 0.1 true none [] {a: []} v]",
+      // No JSON has these.
+      "\"0102\" | HexToBytes",
+      "\"01\" | HexToBytes = b [0.1 2.0] | ToFloat2 = v [b {k: b n: none} 1.5 2.0 \"\\n\" v]",
+    ] {
+      let tool = tool(body);
+      let text = tool.call(&none).unwrap().text;
+      let within = |bytes: usize| {
+        let options = CallOptions {
+          fuel: Some(10_000_000),
+          value_bytes: Some(bytes),
+          ..CallOptions::default()
+        };
+        tool.call_with(&none, &options)
+      };
+      // What making it takes may need more than writing it out.
+      let made = (1..5000).find(|bytes| match within(*bytes) {
+        Err(ToolError::Failed { message, .. }) => message.contains("the call's output"),
+        _ => true,
+      });
+      let made = made.expect("made");
+      match within(text.len()) {
+        Ok(out) => assert_eq!(out.text, text, "{body}"),
+        Err(e) => assert!(made > text.len(), "{body}: {e}, for {} bytes", text.len()),
+      }
+      if made < text.len() {
+        match within(text.len() - 1) {
+          Err(ToolError::Failed { message, .. }) => {
+            assert!(message.contains("the call's output"), "{body}: {message}");
+          }
+          other => panic!("{body}: {other:?}"),
+        }
+      }
+    }
+    // As it was found: 40,000 bytes that become 240,004.
+    let options = CallOptions {
+      fuel: Some(1_000_000),
+      value_bytes: Some(42_000),
+      ..CallOptions::default()
+    };
+    let large = tool(
+      "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 40000 with: c) = t [t]",
+    );
+    assert!(large.call_with(&none, &options).is_err());
+  }
+
   /// `Once(every:)` reads the clock; a plain `Once` does not.
   #[test]
   fn once_every_declares_the_clock() {

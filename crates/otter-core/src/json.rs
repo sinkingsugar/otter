@@ -20,7 +20,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use crate::compose_time::{Meter, TRAVERSAL_BYTES};
+use crate::compose_time::{Meter, TRAVERSAL_BYTES, VALUE_DEPTH};
 use crate::var::{Table, Var};
 
 /// What a text, a sequence or a table takes beside what is in it.
@@ -47,65 +47,108 @@ pub(crate) fn parse_metered(text: &str, meter: &Meter) -> crate::Result<Result<V
   }
 }
 
-/// How many bytes `value` takes written with `indent` (0: compact), at least;
-/// `None` past `cap`, found in at most as many steps, or when it nests too
-/// deeply to be written.
-pub(crate) fn size(value: &Var, indent: usize, cap: usize) -> Option<usize> {
-  fn text(s: &str) -> usize {
-    let escaped = |b: u8| match b {
-      b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
-      0..0x20 => 5,
-      _ => 0,
-    };
-    2 + s.len() + s.bytes().map(escaped).sum::<usize>()
-  }
-  /// Adds to `size`; `false` past `cap`.
-  fn add(value: &Var, indent: usize, depth: usize, cap: usize, size: &mut usize) -> bool {
-    // Of each element, and of the closing bracket: the comma and the line.
-    let line = |depth: usize| 1 + usize::from(indent > 0) + indent * depth;
-    *size += match value {
-      Var::None | Var::Bool(_) => 5,
-      Var::Int(_) => 20,
-      Var::Float(_) => 32,
-      Var::Float2(_) => 2 + 2 * 33,
-      Var::Float3(_) => 2 + 3 * 33,
-      Var::Float4(_) => 2 + 4 * 33,
-      Var::String(s) => text(s),
-      // It fails there.
-      Var::Bytes(_) | Var::Object(_) => 0,
-      Var::Seq(_) | Var::Table(_) => 1 + line(depth),
-    };
-    if *size > cap || depth > MAX_DEPTH {
-      return false;
-    }
-    match value {
-      Var::Seq(items) => items.iter().all(|item| {
-        *size += line(depth + 1);
-        add(item, indent, depth + 1, cap, size)
-      }),
-      Var::Table(table) => table.iter().all(|(key, item)| {
-        *size += line(depth + 1) + text(key) + 2;
-        *size <= cap && add(item, indent, depth + 1, cap, size)
-      }),
-      _ => true,
-    }
-  }
-  let mut size = 0;
-  add(value, indent, 0, cap, &mut size).then_some(size)
-}
-
 /// Writes a value as compact JSON.
 pub fn write(value: &Var) -> Result<String, String> {
-  let mut out = String::new();
-  write_into(value, &mut out, None, 0)?;
-  Ok(out)
+  written(value, None, String::new())
 }
 
 /// Writes a value as JSON indented by `indent` spaces per level.
 pub fn write_pretty(value: &Var, indent: usize) -> Result<String, String> {
-  let mut out = String::new();
-  write_into(value, &mut out, Some(indent), 0)?;
-  Ok(out)
+  written(value, Some(indent), String::new())
+}
+
+/// How many bytes `value` takes as JSON, with `indent` (0: compact), exactly;
+/// `None` when it is more than `cap`, found in at most as many steps. `Err`
+/// when it has no JSON form. Nothing is allocated for it.
+pub fn length(value: &Var, indent: usize, cap: usize) -> Result<Option<usize>, String> {
+  match measure(value, indent, cap) {
+    (length, Ok(())) => Ok(Some(length)),
+    (_, Err(Stop::Full)) => Ok(None),
+    (_, Err(Stop::NoForm(why))) => Err(why),
+  }
+}
+
+/// `length`, and how far it came if it did not come to the end.
+fn measure(value: &Var, indent: usize, cap: usize) -> (usize, Result<(), Stop>) {
+  let mut out = Out {
+    text: String::new(),
+    length: 0,
+    cap: Some(cap),
+  };
+  let done = write_into(value, &mut out, Some(indent).filter(|n| *n > 0), 0);
+  (out.length, done)
+}
+
+/// `write` or `write_pretty` in a run that limits values: measured first, as
+/// far as the fuel goes, and paid for before anything is made.
+pub(crate) fn write_metered(
+  value: &Var,
+  indent: usize,
+  meter: &Meter,
+) -> crate::Result<Result<String, String>> {
+  let cap = meter.most_to_read(1);
+  let length = match measure(value, indent, cap) {
+    (length, Ok(())) => length,
+    (_, Err(Stop::Full)) => return Err(meter.read_past(cap, 1)),
+    (length, Err(Stop::NoForm(why))) => {
+      meter.charge(length as u64)?;
+      return Ok(Err(why));
+    }
+  };
+  meter.allocate(length)?;
+  let indent = Some(indent).filter(|n| *n > 0);
+  Ok(written(value, indent, String::with_capacity(length)))
+}
+
+fn written(value: &Var, indent: Option<usize>, text: String) -> Result<String, String> {
+  let mut out = Out {
+    text,
+    length: 0,
+    cap: None,
+  };
+  match write_into(value, &mut out, indent, 0) {
+    Ok(()) => Ok(out.text),
+    Err(Stop::NoForm(why)) => Err(why),
+    Err(Stop::Full) => unreachable!("there is no cap"),
+  }
+}
+
+/// Where JSON is written to: a text, or, with a cap, nowhere, to measure it.
+/// One writer does both, so what is measured is what is written.
+struct Out {
+  text: String,
+  length: usize,
+  cap: Option<usize>,
+}
+
+/// Why writing ended early.
+enum Stop {
+  /// Past the cap.
+  Full,
+  /// The value has no JSON form.
+  NoForm(String),
+}
+
+impl From<std::fmt::Error> for Stop {
+  fn from(_: std::fmt::Error) -> Stop {
+    Stop::Full
+  }
+}
+
+impl Write for Out {
+  #[inline]
+  fn write_str(&mut self, part: &str) -> std::fmt::Result {
+    match self.cap {
+      None => self.text.push_str(part),
+      Some(cap) => {
+        self.length += part.len();
+        if self.length > cap {
+          return Err(std::fmt::Error);
+        }
+      }
+    }
+    Ok(())
+  }
 }
 
 struct Parser<'a> {
@@ -170,16 +213,20 @@ impl<'a> Parser<'a> {
   }
 
   fn value(&mut self, depth: usize) -> Result<Var, String> {
+    if let Some(meter) = self.meter
+      && depth >= VALUE_DEPTH
+    {
+      self.stopped = Some(meter.too_deep());
+      return Err(String::new());
+    }
     match self.bytes.get(self.at) {
       None => Err(self.error("unexpected end")),
       Some(b'n') => self.literal("null", Var::None),
       Some(b't') => self.literal("true", Var::Bool(true)),
       Some(b'f') => self.literal("false", Var::Bool(false)),
       Some(b'"') => {
-        let text = self.string()?;
-        let bytes = text.len() + STORAGE;
-        self.makes(bytes, bytes)?;
-        Ok(Var::from_string(Arc::from(text)))
+        self.makes(0, STORAGE)?;
+        Ok(Var::from_string(Arc::from(self.string()?)))
       }
       Some(b'[') => {
         if depth >= MAX_DEPTH {
@@ -238,7 +285,7 @@ impl<'a> Parser<'a> {
             const ENTRY: usize = size_of::<(Arc<str>, Var)>();
             // It goes in its place, and those after it move.
             let moved = table.after(&key) * ENTRY / TRAVERSAL_BYTES;
-            let added = ENTRY + STORAGE + key.len() + moved;
+            let added = ENTRY + STORAGE + moved;
             self.makes((table.len() + 1) * ENTRY, added)?;
           }
           table.insert(key, value);
@@ -324,7 +371,8 @@ impl<'a> Parser<'a> {
     Ok(code)
   }
 
-  /// A string, the cursor on its opening quote.
+  /// A string, the cursor on its opening quote. Each part is paid for before
+  /// it is put to those before it.
   fn string(&mut self) -> Result<String, String> {
     self.at += 1;
     let mut out = String::new();
@@ -336,6 +384,7 @@ impl<'a> Parser<'a> {
         }
         self.at += 1;
       }
+      self.makes(out.len() + self.at - run, self.at - run)?;
       // The input is a `&str` and the run stops only at ASCII bytes, so it
       // is whole UTF-8.
       out.push_str(std::str::from_utf8(&self.bytes[run..self.at]).expect("UTF-8 run"));
@@ -351,6 +400,8 @@ impl<'a> Parser<'a> {
             return Err(self.error("unterminated escape"));
           };
           self.at += 1;
+          // At most four bytes, counted when it is known which.
+          let before = out.len();
           match escape {
             b'"' => out.push('"'),
             b'\\' => out.push('\\'),
@@ -383,6 +434,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.error("unknown escape")),
           }
+          self.makes(out.len(), out.len() - before)?;
         }
         Some(_) => return Err(self.error("control character in a string")),
       }
@@ -390,116 +442,117 @@ impl<'a> Parser<'a> {
   }
 }
 
-fn write_string(s: &str, out: &mut String) {
-  out.push('"');
+fn write_string(s: &str, out: &mut Out) -> Result<(), Stop> {
+  out.write_char('"')?;
   for c in s.chars() {
     match c {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
+      '"' => out.write_str("\\\"")?,
+      '\\' => out.write_str("\\\\")?,
+      '\n' => out.write_str("\\n")?,
+      '\r' => out.write_str("\\r")?,
+      '\t' => out.write_str("\\t")?,
       c if (c as u32) < 0x20 => {
-        let _ = write!(out, "\\u{:04x}", c as u32);
+        write!(out, "\\u{:04x}", c as u32)?;
       }
-      c => out.push(c),
+      c => out.write_char(c)?,
     }
   }
-  out.push('"');
-}
-
-fn write_float(f: f64, out: &mut String) -> Result<(), String> {
-  if !f.is_finite() {
-    return Err(format!("{f} has no JSON form"));
-  }
-  // `{:?}` is the shortest text that reads back as the same value, and
-  // always has a fraction or an exponent (`2.0`, `1e-7`).
-  let _ = write!(out, "{f:?}");
+  out.write_char('"')?;
   Ok(())
 }
 
-fn newline(out: &mut String, indent: Option<usize>, depth: usize) {
-  if let Some(n) = indent {
-    out.push('\n');
-    out.extend(std::iter::repeat_n(' ', n * depth));
+fn write_float(f: f64, out: &mut Out) -> Result<(), Stop> {
+  if !f.is_finite() {
+    return Err(Stop::NoForm(format!("{f} has no JSON form")));
   }
+  // `{:?}` is the shortest text that reads back as the same value, and
+  // always has a fraction or an exponent (`2.0`, `1e-7`).
+  write!(out, "{f:?}")?;
+  Ok(())
 }
 
-fn write_into(
-  value: &Var,
-  out: &mut String,
-  indent: Option<usize>,
-  depth: usize,
-) -> Result<(), String> {
+fn newline(out: &mut Out, indent: Option<usize>, depth: usize) -> Result<(), Stop> {
+  if let Some(n) = indent {
+    out.write_char('\n')?;
+    for _ in 0..n * depth {
+      out.write_char(' ')?;
+    }
+  }
+  Ok(())
+}
+
+fn write_into(value: &Var, out: &mut Out, indent: Option<usize>, depth: usize) -> Result<(), Stop> {
   if depth > MAX_DEPTH {
-    return Err("the value nests too deeply for JSON".into());
+    return Err(Stop::NoForm("the value nests too deeply for JSON".into()));
   }
   match value {
-    Var::None => out.push_str("null"),
-    Var::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    Var::None => out.write_str("null")?,
+    Var::Bool(b) => out.write_str(if *b { "true" } else { "false" })?,
     Var::Int(i) => {
-      let _ = write!(out, "{i}");
+      write!(out, "{i}")?;
     }
     Var::Float(f) => write_float(*f, out)?,
     Var::Float2(c) => write_floats(c.iter(), out)?,
     Var::Float3(c) => write_floats(c.iter(), out)?,
     Var::Float4(c) => write_floats(c.iter(), out)?,
-    Var::String(s) => write_string(s, out),
+    Var::String(s) => write_string(s, out)?,
     Var::Bytes(_) => {
-      return Err("a byte string has no JSON form (encode it with ToBase64 first)".into());
+      return Err(Stop::NoForm(
+        "a byte string has no JSON form (encode it with ToBase64 first)".into(),
+      ));
     }
-    Var::Object(_) => return Err(format!("{} has no JSON form", value.text())),
+    Var::Object(_) => return Err(Stop::NoForm(format!("{} has no JSON form", value.text()))),
     Var::Seq(items) => {
-      out.push('[');
+      out.write_char('[')?;
       for (i, item) in items.iter().enumerate() {
         if i > 0 {
-          out.push(',');
+          out.write_char(',')?;
         }
-        newline(out, indent, depth + 1);
+        newline(out, indent, depth + 1)?;
         write_into(item, out, indent, depth + 1)?;
       }
       if !items.is_empty() {
-        newline(out, indent, depth);
+        newline(out, indent, depth)?;
       }
-      out.push(']');
+      out.write_char(']')?;
     }
     Var::Table(table) => {
-      out.push('{');
+      out.write_char('{')?;
       for (i, (key, item)) in table.iter().enumerate() {
         if i > 0 {
-          out.push(',');
+          out.write_char(',')?;
         }
-        newline(out, indent, depth + 1);
-        write_string(key, out);
-        out.push(':');
+        newline(out, indent, depth + 1)?;
+        write_string(key, out)?;
+        out.write_char(':')?;
         if indent.is_some() {
-          out.push(' ');
+          out.write_char(' ')?;
         }
         write_into(item, out, indent, depth + 1)?;
       }
       if !table.is_empty() {
-        newline(out, indent, depth);
+        newline(out, indent, depth)?;
       }
-      out.push('}');
+      out.write_char('}')?;
     }
   }
   Ok(())
 }
 
-fn write_floats<'a>(items: impl Iterator<Item = &'a f32>, out: &mut String) -> Result<(), String> {
-  out.push('[');
+fn write_floats<'a>(items: impl Iterator<Item = &'a f32>, out: &mut Out) -> Result<(), Stop> {
+  out.write_char('[')?;
   for (i, x) in items.enumerate() {
     if i > 0 {
-      out.push(',');
+      out.write_char(',')?;
     }
     // An f32's own shortest text: widened to f64 it would print the
     // binary error (`0.10000000149011612`).
     if !x.is_finite() {
-      return Err(format!("{x} has no JSON form"));
+      return Err(Stop::NoForm(format!("{x} has no JSON form")));
     }
-    let _ = write!(out, "{x:?}");
+    write!(out, "{x:?}")?;
   }
-  out.push(']');
+  out.write_char(']')?;
   Ok(())
 }
 

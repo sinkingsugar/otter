@@ -960,8 +960,10 @@ impl Engine {
     if let Some(child) = self.continuation(h).children.first().copied() {
       return self.enter_kept_frame(child, call, input, ctx);
     }
+    let code = Code::Function(body.clone());
+    Self::pay_for_frames(&code, body.frame(), ctx)?;
     let child = self.build(
-      Code::Function(body.clone()),
+      code,
       None,
       &mut InstanceCtx {
         instance: ctx.instance(),
@@ -980,9 +982,8 @@ impl Engine {
     Ok(())
   }
 
-  /// `prepare_function_call` in a metered run. A frame built for the site is
-  /// charged once the site owns it, so a failure leaves nothing behind; the
-  /// call, by the locals it releases. Apart, so that the way without a meter
+  /// `prepare_function_call` in a metered run, which pays for the locals the
+  /// call releases. Apart, so that the way without a meter
   /// is as it was.
   #[inline(never)]
   fn prepare_metered_call(
@@ -995,35 +996,35 @@ impl Engine {
     if !meter.sizes() {
       return self.prepare_function_call(h, call, ctx);
     }
-    let held = self.continuation(h).children.first().copied();
     self.prepare_function_call(h, call, ctx)?;
     let child = self.continuation(h).children[0];
-    if held != Some(child) {
-      meter.frame(self.kept_bytes(child))?;
-    }
     let locals = self.frames.get(child).map_or(0, |f| f.locals().len());
     meter.charge(meter.releases(locals))
   }
 
-  /// The bytes the frames kept from `child` down take.
-  fn kept_bytes(&self, child: Handle) -> usize {
-    let frame = |h| {
-      let f = self.frames.get(h).expect("invocation frame");
-      let of_composites = f.states.iter().map(|s| match s {
-        // The state of a composite's own is `Maybe`'s, of a byte: no other
-        // that has one runs under a value limit.
-        State::Control(c) if c.custom.is_some() => {
-          std::mem::size_of::<Continuation>() + 2 * std::mem::size_of::<Custom>()
-        }
-        State::Control(_) => std::mem::size_of::<Continuation>(),
-        State::Leaf(_) => 0,
-      });
-      std::mem::size_of::<Frame>()
-        + f.states.len() * std::mem::size_of::<State>()
-        + of_composites.sum::<usize>()
-        + std::mem::size_of_val(f.locals())
+  /// Pays, under a value limit, for the frames `build` is about to make for
+  /// `code`, with `locals` slots: what they take, down to the last child.
+  #[inline(never)]
+  fn pay_for_frames(code: &Code, locals: usize, ctx: &ActivationCtx<'_>) -> Result<()> {
+    use std::mem::size_of;
+    let Some(meter) = ctx.meter.filter(|m| m.sizes()) else {
+      return Ok(());
     };
-    self.invocation_frames(child).into_iter().map(frame).sum()
+    let mut bytes = locals * size_of::<Var>();
+    let mut flows = vec![code.flow()];
+    while let Some(flow) = flows.pop() {
+      bytes += size_of::<Frame>() + flow.nodes.len() * size_of::<State>();
+      for control in flow.nodes.iter().filter_map(|node| node.control()) {
+        bytes += size_of::<Continuation>() + control.len() * size_of::<Handle>();
+        if let Control::Custom(_) = control {
+          // Its own state is `Maybe`'s, of a byte: no other composite that has
+          // one runs under a value limit.
+          bytes += 2 * size_of::<Custom>();
+        }
+        flows.extend((0..control.len()).map(|i| child_flow(&control, i)));
+      }
+    }
+    meter.frame(bytes)
   }
 
   /// Enters a call site's kept frame (a stateful component, or a stateless
@@ -1158,8 +1159,10 @@ impl Engine {
       );
     }
     let owner = self.frames.get(site).expect("caller frame").flow().nodes[call].clone();
+    let code = Code::Block(owner, block);
+    Self::pay_for_frames(&code, 0, ctx)?;
     let child = self.build(
-      Code::Block(owner, block),
+      code,
       block_scope,
       &mut InstanceCtx {
         instance: ctx.instance(),
@@ -1176,9 +1179,6 @@ impl Engine {
     let c = self.continuation(h);
     c.children.push(child);
     c.resets = resets;
-    if let Some(meter) = ctx.meter.filter(|m| m.sizes()) {
-      meter.frame(self.kept_bytes(child))?;
-    }
     Ok(false)
   }
 
@@ -1209,8 +1209,10 @@ impl Engine {
     ctx: &ActivationCtx<'_>,
   ) -> Result<Handle> {
     let plan = crate::reload::keep_plan(old, new);
+    let code = Code::Function(new.clone());
+    Self::pay_for_frames(&code, new.frame(), ctx)?;
     let child = self.build(
-      Code::Function(new.clone()),
+      code,
       None,
       &mut InstanceCtx {
         instance: ctx.instance(),
