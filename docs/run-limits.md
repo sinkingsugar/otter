@@ -86,7 +86,7 @@ Measured on an i9-14900KF against 6d73e6a.
 - **L4: met.** 200,000 generated programs, half of them built without the compiler flags: with and without a value limit the same value, failure and mesh, each on the flat stack, on frames and as literal code. 200,000 more of the older test, which has no value limit.
 - **L5: met** for what §2 counts: `an_operation_is_paid_for_by_its_size` holds some 25 operations to it, and `every_counted_shard_counts` gives each shard of the catalog that may run small and large values, with whatever its parameters declare: one byte less than it makes has to stop it.
 - **L6: met.** Tried at each of the first 200 units with nine ways to catch it, with a value limit on as well for the seven that may run under one, and with values too large made, grown, compared and printed. Before, a `Maybe` caught that the fuel was out. The next step ended the run all the same, but if there was none, the run completed.
-- **L7: met.** The suites pass on all three chips in CI. Least free heap before all this and with its first version: 6,292 and 6,324 bytes on the ESP32, 102,028 and 102,092 on the S3, 38,172 and 38,188 on the C3; `Maybe`, records and the reviews' findings left nothing more behind, test by test. A device stores no size for its types, and a mesh has one table of functions where it had copies. The firmware with the suites grows by some 65 KB of flash (2.7 %): 2,418,816 to 2,484,160 bytes on the ESP32.
+- **L7: met.** The suites pass on all three chips in CI. Least free heap before all this and with its first version: 6,292 and 6,324 bytes on the ESP32, 102,028 and 102,092 on the S3, 38,172 and 38,188 on the C3; with the last, 6,244, 102,108 and 38,300. A device stores no size for its types, and a mesh has one table of functions where it had copies. The firmware with the suites grows by some 66 KB of flash (2.7 %): 2,418,816 to 2,484,752 bytes on the ESP32.
 
 - **L8: met.** Beside a work limit alone the worst is 1.48 times (`e4_nested_record`) and the middle 1.00, the same in six sessions within 0.07.
 
@@ -101,6 +101,8 @@ What limits cost, over the 31 programs of `bench/external`, medians of nine roun
 As first written, with every count in full, `d5_record_five` took 8 to 10 times as long as with a work limit alone, and `b6_pure_dict_access` 4 to 5. What is left is in records inside records: a value that nests others is walked each time it is put into one.
 
 Memory safety: Miri under Stacked and Tree Borrows, on the tests of the VM, the values, the meter, JSON and the shards, on 14 tests of the flat stack and of limits, and on 240 generated programs under each. Clean.
+
+**Accepted.** On 2026-12-29 the maintainer accepted, with the measured numbers, what hot-asm shows against 6d73e6a on aarch64-apple-darwin, and its baseline is refreshed: the loop without a limit 2,267 to 2,268 instructions, with one 2,056 to 2,164, its careful form 1,662 to 1,757, the way for everything else (`slow`) 1,812 to 2,028; starting a run falls from 145 to 137. He accepted on the ESP32 the 66 KB of flash and, on the classic chip, 48 bytes less heap free at the least. No other baseline is refreshed.
 
 Two reviews of the first version found what its own tests had not: a tool's output was measured raw and written escaped, six times as large; `ToLEB128` was not counted; a value of the host's was measured without a look at the fuel; `FromJson` unescaped first and paid after. All are mended and tested.
 
