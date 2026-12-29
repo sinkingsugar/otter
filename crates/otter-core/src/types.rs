@@ -74,6 +74,34 @@ struct Registry {
   ids: HashMap<&'static TypeDesc, Type>,
   shapes: Vec<&'static [Arc<str>]>,
   shape_ids: HashMap<&'static [Arc<str>], Shape>,
+  /// Each description's [`Type::size`].
+  sizes: Vec<u32>,
+}
+
+impl Registry {
+  fn add(&mut self, desc: TypeDesc) -> Type {
+    let ty = Type(u32::try_from(self.descs.len()).expect("too many types"));
+    let of = |t: &Type| self.sizes[t.0 as usize];
+    let size = match &desc {
+      TypeDesc::Seq(inner) => of(inner),
+      TypeDesc::Table(t) => t
+        .keys
+        .iter()
+        .map(|(_, t)| t)
+        .chain(&t.rest)
+        .map(of)
+        .fold(0, u32::saturating_add),
+      TypeDesc::Union(members) => members.iter().map(of).fold(0, u32::saturating_add),
+      _ => 0,
+    };
+    self.sizes.push(size.saturating_add(1));
+    // Descriptions live for the process (the registry never frees them),
+    // so readers get a reference instead of a copy made under the lock.
+    let desc: &'static TypeDesc = Box::leak(Box::new(desc));
+    self.descs.push(desc);
+    self.ids.insert(desc, ty);
+    ty
+  }
 }
 
 /// The primitive descriptions, interned first and in this order, so their
@@ -100,11 +128,10 @@ impl Default for Registry {
       ids: HashMap::default(),
       shapes: Vec::new(),
       shape_ids: HashMap::default(),
+      sizes: Vec::new(),
     };
-    for (i, desc) in PRIMITIVES.iter().enumerate() {
-      let desc: &'static TypeDesc = Box::leak(Box::new(desc.clone()));
-      reg.descs.push(desc);
-      reg.ids.insert(desc, Type(i as u32));
+    for desc in &PRIMITIVES {
+      reg.add(desc.clone());
     }
     reg
   }
@@ -238,13 +265,15 @@ impl Type {
     if let Some(ty) = reg.ids.get(&desc) {
       return *ty;
     }
-    let ty = Type(u32::try_from(reg.descs.len()).expect("too many types"));
-    // Descriptions live for the process (the registry never frees them),
-    // so readers get a reference instead of a copy made under the lock.
-    let desc: &'static TypeDesc = Box::leak(Box::new(desc));
-    reg.descs.push(desc);
-    reg.ids.insert(desc, ty);
-    ty
+    reg.add(desc)
+  }
+
+  /// The type's size written out: itself and every type in it, one held
+  /// twice counted twice (saturating). What prints a type or compares two
+  /// takes time by it, so compose limits it
+  /// ([`crate::compose::MAX_TYPE_SIZE`]).
+  pub fn size(self) -> u32 {
+    registry().read().expect("type registry poisoned").sizes[self.0 as usize]
   }
 
   /// How many type descriptions the process has interned (they are never
@@ -513,6 +542,9 @@ fn table_accepts(expected: &TableType, actual: &TableType) -> bool {
   keys_present && others_accepted && rest_accepted
 }
 
+/// The size of the largest type printed inside another; past it, `…`.
+const PRINTED_NESTED: u32 = 1024;
+
 /// Prints a nested type, parenthesizing a set so `[(Int | None)]` reads
 /// unambiguously.
 struct Nested(Type);
@@ -520,6 +552,9 @@ struct Nested(Type);
 impl fmt::Display for Nested {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self.0.desc() {
+      // Held several times, a type prints as often: a few lines of source
+      // make an error of a megabyte.
+      _ if self.0.size() > PRINTED_NESTED => f.write_str("…"),
       TypeDesc::Union(_) => write!(f, "({})", self.0),
       _ => write!(f, "{}", self.0),
     }

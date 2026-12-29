@@ -1045,10 +1045,17 @@ impl<'a> Parser<'a> {
           let (tokens, mut lex_problems, lenient) =
             Lexer::new(text, open + 1, close).tokenize_marked();
           self.problems.append(&mut lex_problems);
+          // An interpolation is a level like any brace: strings in
+          // strings nest without a bracket of their own.
+          if !self.enter() {
+            return parts;
+          }
           let mut inner = Parser::new(self.source, tokens);
           inner.lenient = lenient;
           inner.depth = self.depth;
+          self.depth -= 1;
           let stmts = inner.statements(None);
+          self.aborted |= inner.aborted;
           self.problems.append(&mut inner.problems);
           let span = Span::new(open, close + 1);
           if stmts.is_empty() {

@@ -708,6 +708,41 @@ pub enum Dep {
   Evaluation(crate::compose_time::EvalUsage),
 }
 
+/// Adds to `deps` what `more` has and it does not: a function reached along
+/// several paths is one dependency. Appended whole, a chain of functions
+/// that each call the one before twice doubled the list per level.
+fn merge_deps<'a>(deps: &mut Vec<Dep>, more: impl Iterator<Item = &'a Dep>) {
+  // What an entry is about: in one compose, equal names are equal
+  // definitions, so no definition is compared.
+  fn key(dep: &Dep) -> (u8, &str, Option<crate::compose_time::EvalUsage>) {
+    match dep {
+      Dep::MeshVar { name, .. } => (0, name, None),
+      Dep::Wire { name, .. } => (1, name, None),
+      Dep::Function { name, .. } => (2, name, None),
+      Dep::Inlined { name, .. } => (3, name, None),
+      Dep::Evaluation(usage) => (4, "", Some(*usage)),
+    }
+  }
+  // Most lists are short: compared in place, without a table.
+  let mut more = more;
+  while deps.len() < 32 {
+    let Some(d) = more.next() else {
+      return;
+    };
+    if !deps.iter().any(|have| key(have) == key(d)) {
+      deps.push(d.clone());
+    }
+  }
+  let mut more = more.peekable();
+  if more.peek().is_none() {
+    return;
+  }
+  let mut seen: crate::hash::HashSet<_> = deps.iter().map(key).collect();
+  let new: Vec<Dep> = more.filter(|d| seen.insert(key(d))).cloned().collect();
+  drop(seen);
+  deps.extend(new);
+}
+
 /// What compose may read besides parameters and input type.
 pub struct ComposeEnv<'a> {
   pub mesh_layout: &'a FrameLayout,
@@ -995,6 +1030,16 @@ pub struct ComposeCtx<'a> {
   /// decoded `Args` to find it in).
   block_param: Option<(*const ShardDef, Arc<str>)>,
 }
+
+/// The largest type a shard may output, by [`Type::size`]. A table of the
+/// table before, twice, doubles per line of source: small in memory, but
+/// printing it in an error, or comparing it with another, walks it whole.
+pub const MAX_TYPE_SIZE: u32 = 65_536;
+
+/// How many input types one function may be composed for in one compose of a
+/// wire or function (`input: Any` composes per input type). Two calls with
+/// new types in each of a chain of functions double them per function.
+pub const MAX_INPUT_TYPES: usize = 256;
 
 /// How deeply flows may nest, counting function bodies and wires composed
 /// for `Spawn`. Compose recurses once per level: past this, it reports
@@ -1483,12 +1528,12 @@ impl ComposeCtx<'_> {
         // callee, and whatever it embedded in turn.
         self.deps.push(dep.clone());
         self.restart_deps.push(dep);
-        self.restart_deps.extend(
+        merge_deps(
+          &mut self.restart_deps,
           body
             .deps
             .iter()
-            .filter(|d| matches!(d, Dep::Inlined { .. }))
-            .cloned(),
+            .filter(|d| matches!(d, Dep::Inlined { .. })),
         );
       }
       Control::If(i) => {
@@ -2003,6 +2048,10 @@ impl ComposeCtx<'_> {
       };
       self.diagnostic_path.pop();
       let mut node_analysis = std::mem::replace(&mut self.analysis, parent_analysis);
+      let composed = composed.and_then(|c| match c.output.size() {
+        size if size > MAX_TYPE_SIZE => Err(type_too_large(def.name())),
+        _ => Ok(c),
+      });
       let composed = match composed {
         Ok(c) => c,
         Err(err) => {
@@ -2113,6 +2162,19 @@ impl ComposeCtx<'_> {
   }
 
   fn wire_def(&mut self, name: &str) -> Option<Arc<WireDef>> {
+    // Referenced before: the same definition, not another copy of it.
+    let known = self.deps.iter().find_map(|d| match d {
+      Dep::Wire { name: n, def } if n == name => Some(def.clone()),
+      _ => None,
+    });
+    if let Some(def) = known {
+      let dep = Dep::Wire {
+        name: name.to_string(),
+        def: def.clone(),
+      };
+      merge_deps(&mut self.restart_deps, std::iter::once(&dep));
+      return def;
+    }
     let def = self.env.wires.get(name).cloned().map(Arc::new);
     let dep = Dep::Wire {
       name: name.to_string(),
@@ -2144,8 +2206,8 @@ impl ComposeCtx<'_> {
       })?;
     let prefix = self.child_prefix(&Child::Wire(name.into()));
     self.analysis.include(&wire.flow.analysis, &prefix);
-    self.deps.extend(wire.deps.iter().cloned());
-    self.restart_deps.extend(wire.deps.iter().cloned());
+    merge_deps(&mut self.deps, wire.deps.iter());
+    merge_deps(&mut self.restart_deps, wire.deps.iter());
     self
       .functions
       .extend(wire.functions.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -2156,6 +2218,14 @@ impl ComposeCtx<'_> {
   /// (including its absence) for cache validation only: a callee's edit
   /// never restarts its callers (golden path §11), reload admission decides.
   fn function_def(&mut self, name: &str) -> Option<Arc<FunctionDef>> {
+    // Called before: the same definition, not another copy of its body.
+    let known = self.deps.iter().find_map(|d| match d {
+      Dep::Function { name: n, def } if n == name => Some(def.clone()),
+      _ => None,
+    });
+    if let Some(def) = known {
+      return def;
+    }
     let def = self.env.functions.get(name).cloned().map(Arc::new);
     self.deps.push(Dep::Function {
       name: name.to_string(),
@@ -2505,11 +2575,19 @@ impl ComposeCtx<'_> {
         }
       }
     }
-    self.deps.extend(body.deps.iter().cloned());
-    self
+    // A body already merged here (another call to it) brings nothing new.
+    let key = FunctionKey::of(&body);
+    if !self
       .functions
-      .extend(body.functions.iter().map(|(k, v)| (k.clone(), v.clone())));
-    self.functions.insert(FunctionKey::of(&body), body.clone());
+      .get(&key)
+      .is_some_and(|b| Arc::ptr_eq(b, &body))
+    {
+      merge_deps(&mut self.deps, body.deps.iter());
+      self
+        .functions
+        .extend(body.functions.iter().map(|(k, v)| (k.clone(), v.clone())));
+      self.functions.insert(key, body.clone());
+    }
     self
       .analysis
       .include(&body.flow.analysis, &[PathStep::Function(name.to_string())]);
@@ -2717,14 +2795,25 @@ fn plain_error(code: &'static str, message: String) -> Error {
   Error::Diagnostic(Box::new(compose_diagnostic(code, message)))
 }
 
+#[cold]
+#[inline(never)]
+fn type_too_large(shard: &str) -> Error {
+  fn_error(
+    shard,
+    "type-too-large",
+    format!(
+      "the type of what {shard} outputs is larger than {MAX_TYPE_SIZE} parts written out: a value that holds another several times has its type as often"
+    ),
+  )
+}
+
 /// The first occurrence in a body with the picked effect: the shard a
 /// `not-pure` diagnostic names.
 fn offending_shard(analysis: &Analysis, pick: fn(Effects) -> bool) -> String {
   analysis
     .occurrences
-    .iter()
-    .find(|o| pick(o.effects))
-    .and_then(|o| match o.path.last() {
+    .first(|effects, _, _| pick(effects))
+    .and_then(|at| match at {
       Some(PathStep::Shard { name, .. }) => Some(name.clone()),
       _ => None,
     })
@@ -2882,6 +2971,9 @@ pub struct ComposeCache {
   /// Functions referenced while being composed, in the current pass.
   recursive_refs: Vec<String>,
   group: Option<RecursiveGroup>,
+  /// How many input types each function was composed for since the
+  /// outermost compose began ([`MAX_INPUT_TYPES`]).
+  input_types: HashMap<String, usize>,
   evaluations: HashMap<u64, Vec<EvalEntry>>,
   /// For each compose-time evaluation in progress, innermost last: how
   /// many names `composing` held when it started. A function among those
@@ -2915,6 +3007,7 @@ impl ComposeCache {
       stats: CacheStats::default(),
       recursive_refs: Vec::new(),
       group: None,
+      input_types: HashMap::default(),
       evaluations: HashMap::default(),
       eval_floors: Vec::new(),
       record_origins: false,
@@ -2953,6 +3046,9 @@ impl ComposeCache {
     }
     self.stats.misses += 1;
 
+    if composing.is_empty() {
+      self.input_types.clear();
+    }
     if composing.contains(&def.name) {
       return Err(wire_error(
         "recursive-wire",
@@ -3063,6 +3159,27 @@ impl ComposeCache {
     // (`compose_call`); reaching here with the name in `composing` cannot
     // happen.
     debug_assert!(!composing.iter().any(|n| n == &def.name));
+    if composing.is_empty() {
+      self.input_types.clear();
+    }
+    // Only a function that takes any input can meet many types.
+    if !def.input.is_scalar() && def.input != input {
+      let types = match self.input_types.get_mut(&def.name) {
+        Some(types) => types,
+        None => self.input_types.entry(def.name.clone()).or_default(),
+      };
+      *types += 1;
+      if *types > MAX_INPUT_TYPES {
+        return Err(fn_error(
+          &def.name,
+          "too-many-input-types",
+          format!(
+            "{} is called with more than {MAX_INPUT_TYPES} different input types, and composes once for each",
+            def.name
+          ),
+        ));
+      }
+    }
     composing.push(def.name.clone());
     let result = {
       // Boxed: compose recurses once per nested body, and the device's
