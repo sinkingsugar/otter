@@ -1349,6 +1349,9 @@ fn json_is_paid_for_as_it_is_read() {
       assert_eq!(limit(&outcome), Some("value-limit"), "{n}: {outcome:?}");
     }
   }
+  if cfg!(miri) {
+    return; // Texts of megabytes, and nothing unsafe reads them.
+  }
   let long = "a".repeat(8 << 20);
   for text in [
     format!("\"{long}\""),
