@@ -5387,7 +5387,7 @@ mod tools {
       .unwrap()
     };
     let none = ToolInput::from_json("{}").unwrap();
-    for body in [
+    let bodies = [
       "\"a text as it is \\n\"",
       "[\"\\n\\n\\n\\n\\n\\n\\n\\n\\\"\\\\\"]",
       "\"00\" | HexToBytes | BytesToString = c \"\" | String.PadEnd(width: 90 with: c) = t [t]",
@@ -5396,7 +5396,15 @@ mod tools {
       // No JSON has these.
       "\"0102\" | HexToBytes",
       "\"01\" | HexToBytes = b [0.1 2.0] | ToFloat2 = v [b {k: b n: none} 1.5 2.0 \"\\n\" v]",
-    ] {
+    ];
+    // The types of the others stay for the life of the process, which has
+    // little room on a device.
+    let count = if cfg!(target_os = "espidf") {
+      2
+    } else {
+      bodies.len()
+    };
+    for body in &bodies[..count] {
       let tool = tool(body);
       let text = tool.call(&none).unwrap().text;
       let within = |bytes: usize| {
