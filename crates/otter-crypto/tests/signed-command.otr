@@ -1,0 +1,191 @@
+// A command signed for a car, from the keys to the message: the worked
+// examples of https://github.com/teslamotors/vehicle-command,
+// pkg/protocol/protocol.md (c5bdbc35), with the test keys it publishes
+// ("client", "vehicle") and nothing else. It shows what the shards of this
+// crate and examples/lib/protobuf.otr do together; `tests/crypto.rs` compares
+// what it outputs with the document.
+
+@include("protobuf.otr")
+
+@const(client-pem "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEICU4zcKal8GcHpmmN9bPT4yXDBGLVu3h5jI+bRYsSzDboAoGCCqGSM49
+AwEHoUQDQgAEsra8aMLaBmXOZWgVWUmWxiOU7di+qQX+eBp1T+aoRacUMwkC8iXp
+Jp1GbgWzSZgf2p2FzCPG+0RKpztikQXcbg==
+-----END EC PRIVATE KEY-----")
+@const(vin "5YJ30123456789ABC")
+
+// Signatures.Tag
+@const(tag-signature-type 0)
+@const(tag-domain 1)
+@const(tag-personalization 2)
+@const(tag-epoch 3)
+@const(tag-expires-at 4)
+@const(tag-counter 5)
+@const(tag-challenge 6)
+@const(tag-flags 7)
+@const(tag-request-hash 8)
+@const(tag-fault 9)
+// Signatures.SignatureType
+@const(gcm-personalized 5)
+@const(hmac 6)
+@const(hmac-personalized 8)
+@const(gcm-response 9)
+@const(infotainment 3)
+@const(encrypt-response 2)
+
+// --- the metadata that a signature covers: tag, length, value ---
+
+@fn(Meta input: Bytes output: Bytes params: {tag: Int} {
+  = value
+  [([tag (value | Count)] | IntsToBytes) value] | Bytes.Join
+})
+@fn(MetaByte input: Int output: Bytes params: {tag: Int} {NumberToBytes("u8") | Meta(tag: tag)})
+@fn(MetaInt input: Int output: Bytes params: {tag: Int} {NumberToBytes("u32be") | Meta(tag: tag)})
+@fn(MetaText input: String output: Bytes params: {tag: Int} {StringToBytes | Meta(tag: tag)})
+@fn(MetaEnd input: None output: Bytes params: {} {[255] | IntsToBytes})
+
+@fn(CommandMeta input: Int output: Bytes params: {epoch: Bytes expires-at: Int counter: Int} {
+  = signature-type
+  [
+    (signature-type | MetaByte(@tag-signature-type))
+    (@infotainment | MetaByte(@tag-domain))
+    (@vin | MetaText(@tag-personalization))
+    (epoch | Meta(@tag-epoch))
+    (expires-at | MetaInt(@tag-expires-at))
+    (counter | MetaInt(@tag-counter))
+    (@encrypt-response | MetaInt(@tag-flags))
+    MetaEnd()
+  ] | Bytes.Join
+})
+
+// --- the messages ---
+
+// A command to the infotainment domain: `signature` is its field of
+// SignatureData.
+@fn(Command input: Bytes output: Bytes params: {signature: Bytes public: Bytes} {
+  = payload
+  [
+    (@infotainment | PbVarint(1) | PbBytes(6))
+    ("2c907bd76c640d360b3027dc7404efde" | HexToBytes | PbBytes(2) | PbBytes(7))
+    (payload | PbBytes(10))
+    ([(public | PbBytes(1) | PbBytes(1)) signature] | Bytes.Join | PbBytes(13))
+    ("58406580528b6a5301391800b4fe9b99" | HexToBytes | PbBytes(51))
+    (@encrypt-response | PbVarint(52))
+  ] | Bytes.Join
+})
+
+@client-pem = client
+client | P256.PublicKey = public
+
+// --- the handshake: the client asks, and checks the car's answer ---
+
+"1588d5a30eabc6f8fc9a951b11f6fd11" | HexToBytes = challenge
+[
+  (@infotainment | PbVarint(1) | PbBytes(6))
+  ("2c907bd76c640d360b3027dc7404efde" | HexToBytes | PbBytes(2) | PbBytes(7))
+  (public | PbBytes(1) | PbBytes(14))
+  (challenge | PbBytes(51))
+] | Bytes.Join = request
+
+@answer | HexToBytes | PbFields = answer
+answer | PbGetBytes(15) = session-info
+answer | PbGetBytes(13) | PbFields | PbGetBytes(6) | PbFields | PbGetBytes(1) = session-info-tag
+
+session-info | PbFields = session
+session | PbGetInt(1) = counter
+session | PbGetBytes(2) = vehicle
+session | PbGetBytes(3) = epoch
+session | PbGetFixed32(4) = clock-time
+
+vehicle | P256.SharedSecret(key: client) | Hash.Sha1 | Slice(to: 16) = key
+
+"session info" | Hmac.Sha2-256(key: key) = session-info-key
+[
+  (@hmac | MetaByte(@tag-signature-type))
+  (@vin | MetaText(@tag-personalization))
+  (challenge | Meta(@tag-challenge))
+  MetaEnd()
+  session-info
+] | Bytes.Join | Hmac.Sha2-256(key: session-info-key) = expected-tag
+expected-tag | ConstantTime.Is(session-info-tag) = authentic
+// One bit of the answer changed.
+[
+  (@hmac | MetaByte(@tag-signature-type))
+  (@vin | MetaText(@tag-personalization))
+  (challenge | Meta(@tag-challenge))
+  MetaEnd()
+  (session-info | Slice(to: -1))
+  ("01" | HexToBytes)
+] | Bytes.Join | Hmac.Sha2-256(key: session-info-key) | ConstantTime.Is(session-info-tag) = forged
+
+// --- the command: turn the air conditioning on ---
+
+1 | PbVarint(1) | PbBytes(10) | PbBytes(2) = action
+counter | Add(1) = next
+clock-time | Add(5) = expires-at
+
+// Encrypted (AES-GCM).
+@gcm-personalized | CommandMeta(epoch: epoch expires-at: expires-at counter: next) = gcm-meta
+// The document's; a real one is `RandomBytes(12)`.
+"dbf79447fa156674dae1caed" | HexToBytes = nonce
+action | AesGcm.Encrypt(key: key nonce: nonce aad: (gcm-meta | Hash.Sha2-256)) = sealed
+sealed | Slice(to: -16) = ciphertext
+sealed | Slice(from: -16) = gcm-tag
+[
+  (epoch | PbBytes(1))
+  (nonce | PbBytes(2))
+  (next | PbVarint(3))
+  (expires-at | PbFixed32(4))
+  (gcm-tag | PbBytes(5))
+] | Bytes.Join | PbBytes(5) = gcm-signature
+ciphertext | Command(signature: gcm-signature public: public) = gcm-command
+
+// Plain, with an HMAC.
+"authenticated command" | Hmac.Sha2-256(key: key) = command-key
+@hmac-personalized | CommandMeta(epoch: epoch expires-at: expires-at counter: next) = hmac-meta
+[hmac-meta action] | Bytes.Join | Hmac.Sha2-256(key: command-key) = hmac-tag
+[
+  (epoch | PbBytes(1))
+  (next | PbVarint(2))
+  (expires-at | PbFixed32(3))
+  (hmac-tag | PbBytes(4))
+] | Bytes.Join | PbBytes(8) = hmac-signature
+action | Command(signature: hmac-signature public: public) = hmac-command
+
+// --- the car's encrypted answer to it, made here as the car makes it ---
+
+[
+  (@gcm-response | MetaByte(@tag-signature-type))
+  (@infotainment | MetaByte(@tag-domain))
+  (@vin | MetaText(@tag-personalization))
+  (1 | MetaInt(@tag-counter))
+  (0 | MetaInt(@tag-flags))
+  ([([@gcm-personalized] | IntsToBytes) gcm-tag] | Bytes.Join | Meta(@tag-request-hash))
+  (0 | MetaInt(@tag-fault))
+  MetaEnd()
+] | Bytes.Join | Hash.Sha2-256 = response-aad
+RandomBytes(12) = response-nonce
+"0a020800" | HexToBytes
+| AesGcm.Encrypt(key: key nonce: response-nonce aad: response-aad)
+| AesGcm.Decrypt(key: key nonce: response-nonce aad: response-aad) = response
+
+{
+  public: (public | ToHex)
+  request: (request | ToHex)
+  counter: counter
+  clock-time: clock-time
+  epoch: (epoch | ToHex)
+  key: (key | ToHex)
+  session-info-key: (session-info-key | ToHex)
+  session-info-tag: (expected-tag | ToHex)
+  authentic: authentic
+  forged: forged
+  action: (action | ToHex)
+  gcm-meta: (gcm-meta | ToHex)
+  ciphertext: (ciphertext | ToHex)
+  gcm-tag: (gcm-tag | ToHex)
+  gcm-command: (gcm-command | ToHex)
+  hmac-tag: (hmac-tag | ToHex)
+  hmac-command: (hmac-command | ToHex)
+  response: (response | ToHex)
+}

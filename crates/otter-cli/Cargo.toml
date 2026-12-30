@@ -17,7 +17,7 @@ path = "src/main.rs"
 # The command ships with TLS (rustls on ring): tools fetch https. A build
 # without it: `--no-default-features --features docs`.
 default = ["docs", "tls", "sqlite", "shell"]
-docs = ["otter-io/docs", "otter-text/docs", "otter-sqlite?/docs", "otter-shell?/docs"]
+docs = ["otter-io/docs", "otter-text/docs", "otter-crypto/docs", "otter-sqlite?/docs", "otter-shell?/docs"]
 tls = ["otter-io/rustls-ring"]
 # `Db.Query` (read-only SQLite, bundled: needs a C compiler).
 sqlite = ["dep:otter-sqlite"]
@@ -26,6 +26,7 @@ shell = ["dep:otter-shell"]
 
 [dependencies]
 otter-core = { path = "../otter-core" }
+otter-crypto = { path = "../otter-crypto", default-features = false }
 otter-io = { path = "../otter-io", default-features = false }
 otter-lang = { path = "../otter-lang" }
 otter-shell = { path = "../otter-shell", default-features = false, features = ["pty"], optional = true }

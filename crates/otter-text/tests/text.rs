@@ -342,3 +342,72 @@ NanoID(1000) = long
     );
   }
 }
+
+// --- numbers ---
+
+#[test]
+fn numbers_as_fixed_width_bytes() {
+  let v = value(
+    r#"
+[
+  (100 | NumberToBytes("u32be") | ToHex)
+  (2650 | NumberToBytes("u32le") | ToHex)
+  (255 | NumberToBytes("u8") | ToHex)
+  (-2 | NumberToBytes("i16be") | ToHex)
+  (-2 | NumberToBytes("i64le") | ToHex)
+  (21.5 | NumberToBytes("f32le") | ToHex)
+  (1 | NumberToBytes("f64be") | ToHex)
+] = written
+[
+  ("5a0a0000" | HexToBytes | BytesToNumber("u32le"))
+  ("ffffffff" | HexToBytes | BytesToNumber("u32be"))
+  ("ffffffff" | HexToBytes | BytesToNumber("i32be"))
+  ("80" | HexToBytes | BytesToNumber("i8"))
+  ("8000000000000000" | HexToBytes | BytesToNumber("i64be"))
+  ("7fffffffffffffff" | HexToBytes | BytesToNumber("u64be"))
+] = ints
+// The output's type is the format's.
+"0000ac41" | HexToBytes | BytesToNumber("f32le") | Add(0.5) = float
+[written ints float]
+"#,
+  );
+  assert_eq!(
+    v.to_string(),
+    r#"[["00000064" "5a0a0000" "ff" "fffe" "feffffffffffffff" "0000ac41" "3ff0000000000000"] [2650 4294967295 -1 -128 -9223372036854775808 9223372036854775807] 22.0]"#
+  );
+  for (script, expected) in [
+    (
+      r#"256 | NumberToBytes("u8")"#,
+      "does not fit in an unsigned 8-bit",
+    ),
+    (
+      r#"-1 | NumberToBytes("u64be")"#,
+      "does not fit in an unsigned 64",
+    ),
+    (
+      r#"32768 | NumberToBytes("i16le")"#,
+      "does not fit in a signed 16",
+    ),
+    (
+      r#"1.0e300 | NumberToBytes("f32be")"#,
+      "does not fit in 32 bits",
+    ),
+    (
+      r#""0102" | HexToBytes | BytesToNumber("u32be")"#,
+      "expected 4 bytes, got 2",
+    ),
+    (
+      r#""ffffffffffffffff" | HexToBytes | BytesToNumber("u64le")"#,
+      "does not fit in an Int",
+    ),
+  ] {
+    let message = failure(script);
+    assert!(message.contains(expected), "{script}: {message}");
+  }
+  for format in ["u32", "f16be", "u8be", "u24le", "x", ""] {
+    let d = errors(&format!("1 | NumberToBytes({format:?})"));
+    assert_eq!(d[0].code, "invalid-argument-value", "{format}");
+  }
+  let d = errors(r#"1.5 | NumberToBytes("u32be")"#);
+  assert_eq!(d[0].code, "input-type-mismatch");
+}

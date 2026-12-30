@@ -1,6 +1,6 @@
 //! Otter text shards that need third-party crates: regular expressions
 //! ([`regex`], on the Rust `regex` engine), hashes ([`hash`]) and random
-//! identifiers ([`id`]). All leaf shards, on every target the core's tests
+//! identifiers ([`id`]); and numbers as fixed-width bytes ([`number`]). All leaf shards, on every target the core's tests
 //! run on except ESP-IDF (wasm included).
 //!
 //! The core's own text shards (`String.*`, encodings, JSON) are in
@@ -9,6 +9,7 @@
 
 pub mod hash;
 pub mod id;
+pub mod number;
 pub mod regex;
 
 /// Every shard type in this crate, for building a `otter_core::Catalog`.
@@ -26,4 +27,6 @@ pub static CATALOG: &[&otter_core::ShardType] = &[
   &hash::XXH3_128,
   &id::UUID,
   &id::NANOID,
+  &number::NUMBER_TO_BYTES,
+  &number::BYTES_TO_NUMBER,
 ];

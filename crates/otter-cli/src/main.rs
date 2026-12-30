@@ -47,6 +47,7 @@ fn base_catalog(include_shell: bool) -> Catalog {
     otter_core::shards::CATALOG,
     otter_io::CATALOG,
     otter_text::CATALOG,
+    otter_crypto::CATALOG,
   ];
   #[cfg(feature = "sqlite")]
   catalogs.push(otter_sqlite::CATALOG);

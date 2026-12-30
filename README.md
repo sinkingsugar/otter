@@ -136,7 +136,8 @@ Working on Otter itself, with or without an agent, starts at [AGENTS.md](AGENTS.
 | `otter-lang` | the language: parser, `check`, `run`, sessions, tools |
 | `otter-cli` | the `otter` command |
 | `otter-io` | HTTP and files, on Tokio; native only |
-| `otter-text` | regular expressions, hashes, UUIDs |
+| `otter-text` | regular expressions, hashes, UUIDs, numbers as bytes |
+| `otter-crypto` | HMAC, P-256 key agreement, AES-GCM, secure random bytes |
 | `otter-sqlite` | read-only SQLite queries; native only |
 | `otter-shell` | processes and terminal sessions, sandboxed on request; native only |
 

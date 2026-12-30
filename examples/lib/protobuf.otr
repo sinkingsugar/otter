@@ -1,0 +1,120 @@
+// The Protocol Buffers wire format in plain Otter: `@include` it. No schema
+// is read: a message is written and read by its field numbers, as the `.proto`
+// file gives them.
+//
+// Writing: each function makes one field, and a message is its fields joined.
+//
+//   [("Ada" | PbString(1)) (36 | PbVarint(2))] | Bytes.Join
+//
+// Reading: `PbFields` takes a message apart, and a `PbGet*` reads one field,
+// by the type the `.proto` file says. As in proto3, a field that is not there
+// reads as zero or empty, and the last of several counts; `PbHas` tells.
+//
+//   message | PbFields = person
+//   person | PbGetString(1) = name
+
+// --- writing ---
+
+@fn(PbTag input: None output: Bytes params: {field: Int wire: Int} {
+  field | Mul(8) | Add(wire) | ToLEB128
+})
+// int32, int64, uint32, uint64, enum, and bool as 0 or 1; not negative.
+@fn(PbVarint input: Int output: Bytes params: {field: Int} {
+  = value
+  [PbTag(field: field wire: 0) (value | ToLEB128)] | Bytes.Join
+})
+@fn(PbFixed32 input: Int output: Bytes params: {field: Int} {
+  = value
+  [PbTag(field: field wire: 5) (value | NumberToBytes("u32le"))] | Bytes.Join
+})
+@fn(PbFloat input: Float output: Bytes params: {field: Int} {
+  = value
+  [PbTag(field: field wire: 5) (value | NumberToBytes("f32le"))] | Bytes.Join
+})
+// bytes, and a message within a message.
+@fn(PbBytes input: Bytes output: Bytes params: {field: Int} {
+  = value
+  [PbTag(field: field wire: 2) (value | Count | ToLEB128) value] | Bytes.Join
+})
+@fn(PbString input: String output: Bytes params: {field: Int} {
+  StringToBytes | PbBytes(field: field)
+})
+
+// --- reading ---
+
+// Where the varint starting at `from` ends.
+@fn(PbVarintEnd input: [Int] output: Int params: {from: Int} {
+  = ints
+  from | Var(at)
+  Repeat({Inc(at)} until: {
+    at | When({IsMoreEqual(ints | Count)} {"protobuf: the message is cut short" | Fail})
+    ints | Take(at) | IsLess(128)
+  })
+  at | Add(1)
+})
+
+// A message's fields, in order: each one's number, wire type and bytes as
+// they are in the message (without a length).
+@fn(PbFields input: Bytes output: [{field: Int wire: Int bytes: Bytes}] params: {} {
+  = message
+  message | BytesToInts = ints
+  message | Count = size
+  0 | Var(at)
+  [] | Var(found) // [tag, start, end] of each
+  While({at | IsLess(size)} {
+    ints | PbVarintEnd(from: at) = tag-end
+    message | Slice(from: at to: tag-end) | FromLEB128 = tag
+    tag-end | Var(start)
+    tag | Mod(8) | Match([
+      0 {ints | PbVarintEnd(from: tag-end)}
+      1 {tag-end | Add(8)}
+      2 {
+        ints | PbVarintEnd(from: tag-end) | Update(start)
+        message | Slice(from: tag-end to: start) | FromLEB128 | Add(start)
+      }
+      5 {tag-end | Add(4)}
+    ] default: {f"protobuf: wire type {tag | Mod(8)} is not supported" | Fail}) = end
+    end | When({IsMore(size)} {"protobuf: the message is cut short" | Fail})
+    [tag start end] | Push(found)
+    end | Update(at)
+  })
+  found | Map({
+    ExpectIntSeq = f
+    {field: (f.0 | Div(8)) wire: (f.0 | Mod(8)) bytes: (message | Slice(from: f.1 to: f.2))}
+  })
+})
+
+@fn(PbHas input: [{field: Int wire: Int bytes: Bytes}] output: Bool params: {field: Int} {
+  Reduce(has f {f.field | Is(field) = this  Any(has this)} init: false)
+})
+// A field's bytes when it is of the wire type, else those given: the reader
+// of a number asks for the number's own, so a wrong `field` says so.
+@fn(PbRaw input: [{field: Int wire: Int bytes: Bytes}] output: Bytes params: {field: Int wire: Int default: Bytes} {
+  Reduce(last f {
+    f.field | If({Is(field)} {
+      f.wire | When({IsNot(wire)} {f"protobuf: field {field} has wire type {f.wire}, not {wire}" | Fail})
+      f.bytes
+    } {last})
+  } init: default)
+})
+// bytes, and a message within a message (`| PbFields` reads that).
+@fn(PbGetBytes input: [{field: Int wire: Int bytes: Bytes}] output: Bytes params: {field: Int} {
+  PbRaw(field: field wire: 2 default: ("" | StringToBytes))
+})
+@fn(PbGetString input: [{field: Int wire: Int bytes: Bytes}] output: String params: {field: Int} {
+  PbGetBytes(field: field) | BytesToString
+})
+// int32, int64, uint32, uint64, enum and bool. A negative one takes ten
+// bytes, 64 bits of two's complement, whose last byte holds the sign alone.
+@fn(PbGetInt input: [{field: Int wire: Int bytes: Bytes}] output: Int params: {field: Int} {
+  PbRaw(field: field wire: 0 default: ("00" | HexToBytes)) = varint
+  varint | Slice(from: 9) | ToHex | If({Is("01")} {
+    [(varint | Slice(to: 9)) ("7f" | HexToBytes)] | Bytes.Join | FromLEB128(signed: true)
+  } {varint | FromLEB128})
+})
+@fn(PbGetFixed32 input: [{field: Int wire: Int bytes: Bytes}] output: Int params: {field: Int} {
+  PbRaw(field: field wire: 5 default: ("00000000" | HexToBytes)) | BytesToNumber("u32le")
+})
+@fn(PbGetFloat input: [{field: Int wire: Int bytes: Bytes}] output: Float params: {field: Int} {
+  PbRaw(field: field wire: 5 default: ("00000000" | HexToBytes)) | BytesToNumber("f32le")
+})
